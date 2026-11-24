@@ -16,7 +16,7 @@
 <meta property="og:image:height" content="640">
 <meta property="og:image:alt" content="A VCD dump, the same signals drawn as a waveform, and the exact JSON answer WaveQ returns">
 <meta name="twitter:card" content="summary_large_image">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "WaveQ", "applicationCategory": "DeveloperApplication", "operatingSystem": "Windows, macOS, Linux", "description": "Exact answers from VCD/FST simulation waveforms for AI agents: values, edges, cycles, X origins, hangs.", "url": "https://ishaandugar.github.io/waveq/", "codeRepository": "https://github.com/IshaanDugar/waveq", "license": "https://www.gnu.org/licenses/agpl-3.0.html", "programmingLanguage": "Python", "softwareVersion": "3.1.0", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "author": {"@type": "Person", "name": "Ishaan Dugar"}}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "WaveQ", "applicationCategory": "DeveloperApplication", "operatingSystem": "Windows, macOS, Linux", "description": "Exact answers from VCD/FST simulation waveforms for AI agents: values, cycles, property checks, coverage, X origins, hangs.", "url": "https://ishaandugar.github.io/waveq/", "codeRepository": "https://github.com/IshaanDugar/waveq", "license": "https://www.gnu.org/licenses/agpl-3.0.html", "programmingLanguage": "Python", "softwareVersion": "3.1.0", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "author": {"@type": "Person", "name": "Ishaan Dugar"}}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -315,6 +315,21 @@
 <b class="token">cycle 3, edge at 35ns, sampled at 34</b></code></pre>
       </div>
     </div>
+  </div>
+</section>
+
+<section class="qa" id="numbers" aria-labelledby="numbers-q">
+  <div class="container">
+    <div class="qa__head qa__head--split">
+      <h2 id="numbers-q">Can it answer with a number?</h2>
+      <p class="lead">Ask for a count, a verdict or a tally. The agent gets one line back, not a list to read. These are real answers from <code>sample.vcd</code>.</p>
+    </div>
+    <ul class="fails fails--ok">
+      <li><code class="fails__call">find_times([valid==1, ready==1], clock="clk", mode="count")</code><code class="fails__reply"><b>2 cycles</b> first at cycle 2, edge at 25ns</code></li>
+      <li><code class="fails__call">check_property(clock="clk", antecedent=[valid==1], consequent_stable=["data"])</code><code class="fails__reply"><b>pass</b> checked 2 cycles, 0 violations</code></li>
+      <li><code class="fails__call">histogram("data", clock="clk")</code><code class="fails__reply"><b>5 cycles</b> {"0": 2, "165": 3}</code></li>
+    </ul>
+    <p class="aside">Conditions can compare one signal with another (<code>rs1 != q_rm</code>), use <code>&lt;</code> and <code>&gt;</code>, masks and bit-selects like <code>data[7:4]</code>.</p>
   </div>
 </section>
 

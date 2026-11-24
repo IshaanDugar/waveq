@@ -9,7 +9,7 @@
     {
       "name": "waveq",
       "source": "./",
-      "description": "Exact answers from VCD/FST simulation waveforms for AI agents: values, edges, cycles, X origins, hangs.",
+      "description": "Exact answers from VCD/FST simulation waveforms for AI agents: values, cycles, property checks, coverage, X origins, hangs.",
       "version": "3.1.0"
     }
   ]

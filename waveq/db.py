@@ -331,6 +331,10 @@ def _parse_header_stream(fh: TextIO) -> tuple[Timescale, list[SignalDef]]:
     return timescale, signal_defs
 
 
+_SCALAR = {"0": "0", "1": "1", "x": "x", "X": "x", "z": "z", "Z": "z"}
+_VECTOR_KIND = {"b": "b", "B": "b", "r": "r", "R": "r", "s": "s", "S": "s"}
+
+
 def _canonical_scalar(ch: str) -> str:
     ch = ch.lower()
     if ch in {"0", "1", "x", "z"}:
@@ -520,6 +524,33 @@ def _existing_clock_defs(db_path: Path) -> list[tuple[str, str]]:
         return []
 
 
+def _existing_names(db_path: Path) -> tuple[list[tuple[str, str]], str]:
+    """Aliases (alias, full_path) and the default scope in an existing cache, so rebuilds keep them."""
+    if not db_path.exists():
+        return [], ""
+    try:
+        con = connect(db_path, readonly=True)
+        try:
+            scope_row = con.execute("SELECT value FROM meta WHERE key='default_scope'").fetchone()
+            scope = scope_row[0] if scope_row else ""
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='aliases'").fetchone():
+                return [], scope
+            return [(r[0], r[1]) for r in con.execute("SELECT alias, full_path FROM aliases")], scope
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return [], ""
+
+
+def _restore_names(con: sqlite3.Connection, aliases: list[tuple[str, str]], scope: str) -> None:
+    if aliases:
+        con.execute("CREATE TABLE IF NOT EXISTS aliases (alias TEXT PRIMARY KEY, full_path TEXT NOT NULL)")
+        known = {r[0] for r in con.execute("SELECT full_path FROM signals")}
+        con.executemany("INSERT OR REPLACE INTO aliases(alias, full_path) VALUES(?, ?)", [(a, p) for a, p in aliases if p in known])
+    if scope:
+        con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('default_scope', ?)", (scope,))
+
+
 def _insert_meta(con: sqlite3.Connection, rows: dict[str, str]) -> None:
     con.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", rows.items())
 
@@ -623,6 +654,7 @@ def build_metadata_database(vcd_path: str | Path, cache_dir: str | Path | None =
         )
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    carried_names = _existing_names(db_path)
     tmp_path = db_path.with_suffix(db_path.suffix + ".tmp")
     if tmp_path.exists():
         tmp_path.unlink()
@@ -646,6 +678,7 @@ def build_metadata_database(vcd_path: str | Path, cache_dir: str | Path | None =
     meta = _base_meta(source, source_stat, timescale, len(signal_defs))
     meta["build_state"] = "metadata_ready"
     _insert_meta(con, meta)
+    _restore_names(con, *carried_names)
     _create_indexes(con, "metadata")
     _finish_build_db(con)
     _replace_cache(tmp_path, db_path)
@@ -687,8 +720,12 @@ def build_database(
     rebuild: bool = False,
     level: str = "full",
     signals: Iterable[str] | None = None,
+    window: tuple[int | None, int | None] | None = None,
 ) -> BuildStats:
     """Build (or reuse) the indexed cache.
+
+    window: (start_tick, end_tick), either None for open. Only that span is indexed: values held at
+    start become runs beginning there, nothing earlier is stored, and parsing stops after end.
 
     signals: exact full paths to index. The whole dump is still parsed, but only these signals'
     changes, runs and edges are stored, and the cache records the subset so queries on any other
@@ -714,8 +751,17 @@ def build_database(
         requested_ready.append("edges")
     status = cache_status(source, cache_dir)
     wanted: set[str] | None = set(signals) if signals else None
+    win_start = window[0] if window and window[0] is not None and window[0] > 0 else None
+    win_end = window[1] if window and window[1] is not None else None
+    if win_start is not None and win_end is not None and win_end < win_start:
+        raise ValueError("index window end must be >= start")
     existing_subset = indexed_subset(db_path) if status.get("cache_valid") else None
     covers = existing_subset is None or (wanted is not None and wanted <= existing_subset)
+    old_meta = status.get("metadata", {}) if status.get("cache_valid") else {}
+    if old_meta.get("index_window") == "1":
+        old_start = int(old_meta.get("index_start_tick", 0))
+        old_end = int(old_meta["index_window_end"]) if old_meta.get("index_window_end") else None
+        covers = covers and (win_start or 0) >= old_start and (old_end is None or (win_end is not None and win_end <= old_end))
     if wanted is not None and existing_subset is not None and not covers:
         wanted |= existing_subset
     if not rebuild and status.get("cache_valid") and covers and all(x in status.get("ready_levels", []) for x in requested_ready):
@@ -737,6 +783,7 @@ def build_database(
         )
 
     carried_clocks = _existing_clock_defs(db_path) if build_edges else []
+    carried_names = _existing_names(db_path)
     tmp_path = db_path.with_suffix(db_path.suffix + ".tmp")
     if tmp_path.exists():
         tmp_path.unlink()
@@ -770,6 +817,9 @@ def build_database(
     current_run_start: dict[int, int] = {}
     pending_final_by_id: dict[str, str] = {}
     last_raw_by_id: dict[str, str] = {}
+    before_window = win_start is not None
+    pre_window: dict[str, str] = {}  # id code -> value held when the window opens
+    stopped_early = False
     changes_batch: list[tuple[int, int, int, int]] = []
     runs_batch: list[tuple[int, int, int, int]] = []
     edges_batch: list[tuple[int, int, int, int, str]] = []
@@ -823,39 +873,47 @@ def build_database(
             con.executemany("INSERT INTO signal_runs(signal_id, start_tick, end_tick, value_id) VALUES(?, ?, ?, ?)", runs_batch)
             runs_batch = []
         if edges_batch and (force or len(edges_batch) >= VALUE_BATCH):
-            con.executemany(
-                "INSERT INTO signal_edges(signal_id, tick, from_value_id, to_value_id, edge_kind) VALUES(?, ?, ?, ?, ?)",
-                edges_batch,
-            )
+            con.executemany("INSERT INTO signal_edges(signal_id, tick, from_value_id, to_value_id, edge_kind) VALUES(?, ?, ?, ?, ?)", edges_batch)
             edges_batch = []
 
     def flush_pending(final_tick: int) -> None:
         nonlocal run_count, edge_count, pending_final_by_id
         if not pending_final_by_id:
             return
-        for id_code, raw in list(pending_final_by_id.items()):
-            for sig in id_to_signals.get(id_code, []):
-                prev = current_value.get(sig.signal_id, "x")
+        for id_code, raw in pending_final_by_id.items():
+            new_vid = value_ids.get(raw) or value_id(raw)
+            for sig in id_to_signals[id_code]:
+                sid = sig.signal_id
+                prev = current_value[sid]
                 if raw == prev:
                     continue
-                start_tick = current_run_start[sig.signal_id]
+                prev_vid = value_ids[prev]
+                start_tick = current_run_start[sid]
                 if build_runs and final_tick > start_tick:
-                    runs_batch.append((sig.signal_id, start_tick, final_tick, value_id(prev)))
+                    runs_batch.append((sid, start_tick, final_tick, prev_vid))
                     run_count += 1
                 if build_edges:
-                    prev_vid = value_id(prev)
-                    new_vid = value_id(raw)
-                    edges_batch.append((sig.signal_id, final_tick, prev_vid, new_vid, classify(prev, raw, prev_vid, new_vid, sig.width == 1)))
+                    if prev == "0" and raw == "1":
+                        kind = "rise"
+                    elif prev == "1" and raw == "0":
+                        kind = "fall"
+                    else:
+                        kind = classify(prev, raw, prev_vid, new_vid, sig.width == 1)
+                    edges_batch.append((sid, final_tick, prev_vid, new_vid, kind))
                     edge_count += 1
-                current_value[sig.signal_id] = raw
-                current_run_start[sig.signal_id] = final_tick
+                current_value[sid] = raw
+                current_run_start[sid] = final_tick
         pending_final_by_id = {}
-        flush_batches()
+        if len(changes_batch) >= VALUE_BATCH or len(runs_batch) >= VALUE_BATCH or len(edges_batch) >= VALUE_BATCH or len(values_batch) >= VALUE_BATCH:
+            flush_batches()
 
     def record_change(raw: str, id_code: str) -> None:
         nonlocal change_count, ordinal, min_tick
         sigs = id_to_signals.get(id_code)
         if not sigs:
+            return
+        if before_window:
+            pre_window[id_code] = raw
             return
         if last_raw_by_id.get(id_code) == raw:
             # Re-dump of the value already held ($dumpall, $dumpon, redundant writes): not a change.
@@ -863,13 +921,12 @@ def build_database(
         last_raw_by_id[id_code] = raw
         if min_tick is None:
             min_tick = current_tick
-        vid = value_id(raw)
+        vid = value_ids.get(raw) or value_id(raw)
         for sig in sigs:
             ordinal += 1
             changes_batch.append((sig.signal_id, current_tick, ordinal, vid))
             change_count += 1
         pending_final_by_id[id_code] = raw
-        flush_batches()
 
     with _open_text(source) as fh:
         timescale, signal_defs = _parse_header_stream(fh)
@@ -904,6 +961,19 @@ def build_database(
                     current_tick = int(line[1:].strip())
                 except ValueError as exc:
                     raise ValueError(f"malformed VCD timestamp: {line!r}") from exc
+                if before_window and current_tick >= win_start:
+                    # The window opens: what each signal held just before becomes its first run.
+                    before_window = False
+                    for id_code, raw in pre_window.items():
+                        value_id(raw)
+                        last_raw_by_id[id_code] = raw
+                        for sig in id_to_signals[id_code]:
+                            current_value[sig.signal_id] = raw
+                    for sig in indexed_defs:
+                        current_run_start[sig.signal_id] = win_start
+                if win_end is not None and current_tick > win_end:
+                    stopped_early = True
+                    break
                 max_tick = max(max_tick, current_tick)
                 continue
             if first == "$":
@@ -913,8 +983,9 @@ def build_database(
                 if keyword not in _DUMP_BLOCKS and not line.endswith((" $end", "	$end")):
                     skip_until_end = True
                 continue
-            if first in "01xXzZ":
-                record_change(_canonical_scalar(first), line[1:].strip())
+            scalar = _SCALAR.get(first)
+            if scalar is not None:
+                record_change(scalar, line[1:].lstrip())
                 continue
             if first == "p":
                 # Extended VCD port change: p<one state char per bit> <strength0> <strength1> <id>
@@ -927,14 +998,21 @@ def build_database(
                         record_change("b" + bits, parts[-1])
                 continue
             if first in "bBrRsS":
-                parts = line.split(maxsplit=1)
+                parts = line.split(None, 1)
                 if len(parts) != 2:
                     continue
-                record_change(_canonical_vector(first, parts[0][1:]), parts[1].strip())
+                record_change(_VECTOR_KIND[first] + parts[0][1:].lower(), parts[1].lstrip())
                 continue
             # Ignore anything else that is not a recognizable value change.
 
-    flush_pending(current_tick)
+    if before_window:
+        con.close()
+        tmp_path.unlink(missing_ok=True)
+        raise ValueError(f"index window starts at tick {win_start}, after the dump ends (last tick {max_tick})")
+    if not stopped_early:
+        flush_pending(current_tick)
+    else:
+        max_tick = win_end
     end_tick = max_tick + 1
     if build_runs:
         for sig in indexed_defs:
@@ -958,11 +1036,16 @@ def build_database(
         "max_tick": str(max_tick),
         "index_subset": "1" if wanted is not None else "0",
         "indexed_signal_count": str(len(indexed_defs)),
+        "index_window": "1" if (win_start is not None or win_end is not None) else "0",
+        "index_start_tick": str(win_start or 0),
+        "index_window_end": str(win_end) if win_end is not None else "",
+        "index_stopped_early": "1" if stopped_early else "0",
     })
     if wanted is not None:
         con.execute("CREATE TABLE indexed_signals (signal_id INTEGER PRIMARY KEY)")
         con.executemany("INSERT INTO indexed_signals(signal_id) VALUES(?)", ((sig.signal_id,) for sig in indexed_defs))
     _insert_meta(con, meta)
+    _restore_names(con, *carried_names)
     _create_indexes(con, level)
     # Keep clocks defined against the previous cache; re-derive them from the new edges.
     for full_path, edge_kind in carried_clocks:

@@ -2,7 +2,7 @@
 
 > Free, open-source MCP server and CLI that lets AI agents read digital simulation waveforms (VCD, Extended VCD, and FST/LXT/VZT via GTKWave's converters) and get exact answers instead of raw dumps. Pure Python, no dependencies, runs locally.
 
-Use WaveQ when an agent needs a signal's value at a time, the changes or edges in a window, when a condition held (per clock cycle), what went X and when, where a hung design went quiet, FSM transitions, request/response latency, or where two simulation runs first diverge.
+Use WaveQ when an agent needs a signal's value at a time, the changes or edges in a window, when a condition held (per clock cycle, including one signal compared with another), whether a rule holds on every cycle (`check_property`), value coverage (`histogram`), what went X and when, what changed around an assertion hit, where a hung design went quiet, FSM transitions, request/response latency, or where two simulation runs (or a mutant) diverge. Answers can be a count, a summary with a few examples, or a compact table.
 
 - [README and install](https://github.com/IshaanDugar/waveq#readme)
 - [Agent workflow (AGENTS.md)](https://github.com/IshaanDugar/waveq/blob/main/AGENTS.md)

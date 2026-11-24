@@ -95,13 +95,18 @@ See [AGENTS.md](AGENTS.md) for the recommended tool workflow.
 - Query values at a time, changes in a window, edges, and stability
 - Summarize a debug window with `window_digest` instead of raw dumps
 - Find when conditions held with `find_times` — e.g. every cycle where `valid==1 && ready==1` at a rising clock edge — and sample the payload (address, data) of each match in the same call
-- Debug helpers: `x_report` (where did this X come from?), `activity` (where did a hung design go quiet?), `state_transitions` (FSM summary), `pair_events` (request→response latency and requests that never completed), `list_scopes` (browse the hierarchy)
+- Conditions compare a signal with a constant **or with another signal** (`rs1 != q_rm`), with `== != < <= > >=`, masks, signed compares and bit-selects (`data[7:4]`)
+- Ask for a number instead of a dump: `mode="count"`, `"summary"` (count, first/last, payload stats, 3 examples), `"table"` (columns + rows with short names) or `"rows"`
+- `check_property`: an offline assertion over clock cycles (`antecedent |-> ##[m:n] consequent`, or "these signals stay stable") that returns counts and the first violations only
+- `histogram`: value coverage per clock cycle, optionally filtered and binned
+- Debug helpers: `x_report` (where did this X come from?), `activity` (where did a hung design go quiet?), `state_transitions` (FSM summary), `pair_events` (request→response latency and requests that never completed), `explain_time` (what changed around an assertion hit), `diff_summary` / `first_divergence` (where a mutant or failing run differs), `list_scopes` (browse the hierarchy)
+- Short names: `set_scope` makes leaf names resolve inside one block, `define_alias` gives signals names that answers then use
 - Build a clock cycle index and query by cycle
 - Return `ok: false` on missing signals, bad times, or partial batch failures — no silent success
 
 ## What it does not do
 
-WaveQ is **not** a simulator, waveform viewer, assertion engine, or protocol checker. It reports observed VCD facts. Do not use it alone to prove APB/AHB/AXI correctness, CDC safety, or formal properties. Commercial formats (FSDB, VPD, WLF, SHM) are out of scope: dump VCD from the simulator instead.
+WaveQ is **not** a simulator, waveform viewer, formal tool, or protocol checker. It reports observed VCD facts; `check_property` checks a rule over the cycles in one dump, which is evidence, not proof. Do not use it alone to prove APB/AHB/AXI correctness, CDC safety, or formal properties. Commercial formats (FSDB, VPD, WLF, SHM) are out of scope: dump VCD from the simulator instead.
 
 ## Formats
 
@@ -123,28 +128,35 @@ WaveQ is size-aware. Small VCDs may auto-index on configure; larger files stay m
 | 50–250 MB | large | Metadata only |
 | > 250 MB | huge | Metadata only |
 
+On very long runs, index only what you need: `signals=[...]` stores just those signals, and `start` / `end` index just a time window (parsing stops at `end`). Both work on `configure_waveform` and `build_index`, and together they make a 100M-cycle dump practical.
+
 The cache goes in `.waveq_cache` next to the VCD, except when that folder is synced (OneDrive, Dropbox, Google Drive, iCloud) or read-only: then it goes in the per-user cache directory (`%LOCALAPPDATA%\waveq\cache`, `~/Library/Caches/waveq`, or `~/.cache/waveq`). Set `WAVEQ_CACHE_DIR` or pass `cache_dir` to choose explicitly.
 
 Recommended agent workflow:
 
-1. `configure_waveform` (with `index="full"` if you will query it) → 2. `list_scopes` / `resolve_signals` → 3. `define_clock` (for cycles) → 4. `window_digest` near the failure → 5. follow up with `values_at`, `changes_many`, `edges`, or `find_times` for "when did X happen?"
+1. `configure_waveform` (with `index="full"` if you will query it) → 2. `list_scopes` / `resolve_signals(compact=true)` → 3. `set_scope` / `define_alias` → 4. `define_clock` (for cycles) → 5. `explain_time` or `window_digest` near the failure → 6. `find_times`, `pair_events`, `check_property`, `histogram` for questions whose answer is a number
 
-### MCP tools (25)
+### MCP tools (31)
 
 | Tool | Purpose |
 |------|---------|
 | `configure_waveform` | Load VCD metadata and cache |
 | `index_status` | Check which index levels are ready |
 | `build_index` | Build `changes`, `runs`, `edges`, or `full`, for every signal or only the `signals` you name |
-| `waveform_info` | Timescale, signal count, time range |
-| `resolve_signals` | Match approximate names to exact paths |
+| `waveform_info` | Timescale, signal count, time range, aliases, default scope |
+| `set_scope` / `define_alias` | Short names: bare leaves resolve inside a scope; aliases name signals in answers |
+| `resolve_signals` | Match approximate names to exact paths (`compact=true`: one line each) |
 | `value_at` / `values_at` | Signal value(s) at one time |
 | `changes` / `changes_many` | Transition lists in a window |
 | `edges` / `first_edge_after` | Precomputed edge facts |
 | `stable_between` | Held-value check over a range |
 | `window_digest` | Compact "what changed here?" summary |
 | `find_times` | When/whether conditions held: time intervals, or clock cycles (sampled before the edge), optionally with each match's payload values |
+| `check_property` | Offline assertion: whenever the antecedent holds, the consequent follows within `##[m:n]` or signals stay stable; counts and first violations |
+| `histogram` | Value coverage per clock cycle, with optional conditions and bins |
+| `explain_time` | What changed in a scope within ± N cycles of a time, nearest first, plus x/z there |
 | `first_divergence` | Compare two VCD runs and report when and on which signals they first differ |
+| `diff_summary` | One row per diverging signal: first divergence and how many cycles (or ticks) differ |
 | `define_clock` | Build cycle index from clock edges |
 | `time_to_cycle` / `cycle_to_time` | Time ↔ cycle conversion |
 | `values_at_cycle` / `changes_by_cycle` | Cycle-based queries (`sample="before"` matches `find_times`) |
@@ -153,6 +165,31 @@ Recommended agent workflow:
 | `activity` | Last change per signal and idle signals — where a hung design went quiet |
 | `state_transitions` | From→to transition counts and time spent in each value |
 | `pair_events` | Pair request/response cycles (in order, or per ID): latency stats, unmatched requests, orphan responses |
+
+### Conditions
+
+```json
+{"signal": "qst", "value": 4}
+{"signal": "rs1", "op": "!=", "other": "q_rm"}
+{"signal": "data[7:4]", "value": "0xa"}
+{"signal": "status", "mask": "0x0f00", "op": ">=", "value": "0x0300"}
+{"signal": "offset", "signed": true, "op": "<", "value": -4}
+```
+
+Conditions in one call are ANDed. A value containing x or z is never equal, less or greater than anything, so only `!=` matches it; ask for it directly with `"value": "x"`. Bit-selects use the declared range (`data[15:8]` on a `[15:8]` vector), and only the selected bits need to be known.
+
+### Output modes
+
+`find_times`, `pair_events`, `changes`, `changes_many` and `edges` take `mode`:
+
+| Mode | Returns |
+|---|---|
+| `count` | the count, plus the first and last match |
+| `summary` | count, first/last, per-payload distinct/min/max/top values, and a few examples as a table (scans every match) |
+| `table` | `{"columns": [...], "rows": [[...]]}` with short column names |
+| `rows` | one full object per match |
+
+Over MCP, `find_times` and `pair_events` default to `summary` and the change and edge lists to `table`; the engine and CLI default to `rows`.
 
 ### Result shape
 
@@ -216,14 +253,20 @@ Large files stay metadata-only at configure time — you pay for indexing only w
 waveq info <vcd>
 waveq configure <vcd>
 waveq index-status <vcd>
-waveq build-index <vcd> --level full [--signals tb.clk tb.valid tb.data]
-waveq resolve <vcd> <query>
+waveq build-index <vcd> --level full [--signals tb.clk tb.valid tb.data] [--start 1ms --end 2ms]
+waveq resolve <vcd> <query> [--compact]
 waveq value <vcd> <signal> <time>
 waveq values <vcd> <time> <signal> [...]
 waveq changes <vcd> <signal> <start> <end>
 waveq edges <vcd> <signal> --kind rise --start 0ns --end 50ns
 waveq digest <vcd> <center> <radius> [--scope <hier>]
-waveq find <vcd> "tb.valid==1" "tb.ready==1" [--clock tb.clk] [--sample before|at] [--limit N] [--payload tb.data]
+waveq find <vcd> "tb.valid==1" "tb.ready==1" [--clock tb.clk] [--sample before|at] [--limit N] [--payload tb.data] [--mode count|summary|table|rows]
+waveq find <vcd> "tb.rs1!=@tb.q_rm" "tb.data&0xf0>=0x30" --clock tb.clk --mode count    # @ = another signal, &MASK
+waveq check <vcd> --clock tb.clk --if "tb.req==1" --then "tb.ack==1" --delay "##[1:4]"
+waveq check <vcd> --clock tb.clk --if "tb.busy==1" --stable tb.addr tb.len
+waveq hist <vcd> tb.state --clock tb.clk [--when "tb.valid==1"] [--bins 0:7 8:max]
+waveq explain <vcd> 1397245ns --clock tb.clk --scope u_core [--cycles 2]
+waveq diffsum <vcd_a> <vcd_b> [--clock tb.clk] [--signals ...]
 waveq scopes <vcd> [prefix] [--max-depth N]
 waveq xreport <vcd> [--time 500ns] [--scope u_core]
 waveq activity <vcd> [--start 0ns] [--end 1us] [--scope u_core] [--ignore tb.clk]

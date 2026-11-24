@@ -213,6 +213,8 @@ p code, dd code, td code, .aside code { padding: 0 var(--space-2xs); background:
 .fails__call { font-size: var(--text-md); color: var(--color-ink); overflow-wrap: anywhere; }
 .fails__reply { font-size: var(--text-sm); color: var(--color-ink-2); overflow-wrap: anywhere; }
 .fails__reply b { display: inline-block; margin-right: var(--space-sm); font-weight: 500; color: var(--color-error); }
+.fails--ok .fails__reply b { color: var(--color-success); }
+.fails + .aside { margin-top: var(--space-lg); }
 
 /* connect */
 .connect { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: var(--space-3xl); align-items: start; }

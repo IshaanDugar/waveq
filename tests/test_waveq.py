@@ -438,7 +438,7 @@ class FindTimesTests(unittest.TestCase):
         self.assertEqual(e.find_times([{"signal": "nope", "value": "1"}])["status"], "bad_condition")
         self.assertEqual(e.find_times([{"signal": "tb.valid", "value": "2"}])["status"], "bad_condition")
         self.assertEqual(e.find_times([{"signal": "tb.data", "value": "0x100"}])["status"], "bad_condition")
-        self.assertEqual(e.find_times([{"signal": "tb.valid", "op": ">", "value": "0"}])["status"], "bad_condition")
+        self.assertEqual(e.find_times([{"signal": "tb.valid", "op": "=~", "value": "0"}])["status"], "bad_condition")
         self.assertEqual(e.find_times([{"signal": "tb.valid", "value": "high"}])["status"], "bad_condition")
         self.assertEqual(e.find_times([{"signal": "tb.valid", "value": "1"}], end="500ns")["status"], "time_out_of_range")
         self.assertEqual(e.find_times([{"signal": "tb.valid", "value": "1"}], clock="tb.clk")["status"], "clock_not_defined")
@@ -1175,7 +1175,7 @@ class MCPTests(unittest.TestCase):
         try:
             self.assertFalse(self.call_tool("configure_waveform", {"vcd_path": str(FIXTURES / "sample.vcd"), "cache_dir": str(tmp), "rebuild": True})["isError"])
             self.assertFalse(self.call_tool("define_clock", {"signal": "tb.clk"})["isError"])
-            r = self.call_tool("find_times", {"conditions": [{"signal": "tb.valid", "value": "1"}, {"signal": "tb.ready", "value": "1"}], "clock": "tb.clk", "limit": 1})
+            r = self.call_tool("find_times", {"conditions": [{"signal": "tb.valid", "value": "1"}, {"signal": "tb.ready", "value": "1"}], "clock": "tb.clk", "limit": 1, "mode": "rows"})
             self.assertFalse(r["isError"], r)
             self.assertEqual([m["cycle_index"] for m in r["structuredContent"]["data"]["matches"]], [2])
             r = self.call_tool("pair_events", {
@@ -1186,7 +1186,7 @@ class MCPTests(unittest.TestCase):
             })
             self.assertFalse(r["isError"], r)
             self.assertEqual(r["structuredContent"]["data"]["pair_count"], 1)
-            r = self.call_tool("find_times", {"conditions": [{"signal": "tb.valid", "value": "1"}], "clock": "tb.clk", "payload": ["tb.data"], "limit": 1})
+            r = self.call_tool("find_times", {"conditions": [{"signal": "tb.valid", "value": "1"}], "clock": "tb.clk", "payload": ["tb.data"], "limit": 1, "mode": "rows"})
             self.assertEqual(r["structuredContent"]["data"]["matches"][0]["values"], {"tb.data [7:0]": "0xa5"})
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

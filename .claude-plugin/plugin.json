@@ -1,7 +1,7 @@
 {
   "name": "waveq",
   "version": "3.1.0",
-  "description": "Exact answers from VCD/FST simulation waveforms for AI agents: values, edges, cycles, X origins, hangs.",
+  "description": "Exact answers from VCD/FST simulation waveforms for AI agents: values, cycles, property checks, coverage, X origins, hangs.",
   "author": {
     "name": "Ishaan Dugar",
     "url": "https://github.com/IshaanDugar"

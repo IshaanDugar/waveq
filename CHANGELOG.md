@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Conditions (in `find_times`, `pair_events`, `check_property`, `histogram`) compare a signal with another signal (`{"signal": "rs1", "op": "!=", "other": "q_rm"}`), use `<`, `<=`, `>`, `>=`, an optional `mask` and `signed` compare, and bit-selects by declared index (`data[7:4]`, `data[3]`); only the selected, unmasked bits need to be known. CLI: `SIGNAL!=@OTHER`, `SIGNAL&MASK>=VALUE`
+- Output modes on `find_times`, `pair_events`, `changes`, `changes_many` and `edges`: `count`, `summary` (count, first/last, per-payload distinct/min/max/top values, a few examples), `table` (columns + rows, short names) and `rows` (the previous shape). Over MCP, `find_times` and `pair_events` default to `summary` and the change/edge lists to `table`; the engine and CLI keep `rows`
+- `check_property`: an offline implication over clock cycles. Whenever the antecedent holds, consequent conditions must hold within a delay window (`##3`, `##[1:4]`, `##[1:$]`) and/or `consequent_stable` signals must keep their value; returns checked, passed and violation counts with the first violations and their values. CLI `waveq check`
+- `histogram`: count a signal's (or bit-select's) value on every clock cycle, filtered by `when` conditions and optionally binned. CLI `waveq hist`
+- `explain_time`: signals in a scope that changed within ± N cycles of a time (or a radius), nearest change first, with values before and after, plus the x/z report there. CLI `waveq explain`
+- `diff_summary`: one row per diverging signal against a second run, with the first divergence and how many cycles (or ticks and stretches) differ. CLI `waveq diffsum`
+- `define_alias` and `set_scope`: aliases resolve first and name signals in answers; a default scope makes bare leaf names resolve inside one block. Both are stored in the cache and survive rebuilds
+- `resolve_signals(compact=true)`: one `leaf | width | path` line per candidate
+- Time-window index: `build_index(start=, end=)` and `configure_waveform(start=, end=)` index only that span (values held at the start become its first runs; parsing stops after the end); queries outside it fail with `time_out_of_range`. `configure_waveform(signals=[...])` indexes only those signals in one call
+- Signal names containing `[` that are not found now say that unpacked arrays are often not dumped (xsim VCD) and how to get them
 - `find_times` MCP tool and `waveq find` CLI command: find when ANDed conditions (`==`/`!=` against x, z, decimal, hex, or binary) hold, as time intervals or as clock cycles sampled just before (default) or at each edge
 - `find_times` `payload`: sample extra signals (address, data, IDs) at every match in the same pass, returned as width-padded hex
 - `list_scopes`: browse the hierarchy with direct and subtree signal counts; works on metadata alone, before any index build
@@ -28,6 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Performance
 
+- Index builds about 10% faster: value ids are looked up once per change, batches are checked once per timestep, and scalar and vector values are canonicalised by table lookup
 - `window_digest` gathers values and counts for all signals in a fixed number of batched queries instead of several per signal (~5x faster in the benchmark)
 - `values_at` reads all held values in one query
 - Index builds write the temporary database without journaling or fsync (it is renamed into place only when complete) and classify edges from per-value x/z flags computed once: full builds ~2x faster in the benchmark
@@ -38,6 +49,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The MCP tool table listed `define_clock`, `time_to_cycle`, `cycle_to_time`, `values_at_cycle` and `changes_by_cycle` twice; the second copy of `values_at_cycle` dropped the `sample` option, so MCP clients never saw it
+- MCP `initialize` negotiates the protocol version: it echoes a version it supports and otherwise answers with its latest, instead of echoing anything
+- `window_digest` matches `scope` on whole path segments like the other scope tools (`u_apb` no longer matches `u_apb2`), and an unknown scope fails with `scope_not_found`
 - Unknown edge kinds (e.g. `posedge`) now fail with `bad_edge_kind` instead of returning zero results; MCP schemas and the CLI advertise the valid kinds
 - `define_clock` fails with `no_clock_edges` when the signal has no edges of the requested kind instead of defining a 0-cycle clock
 - `window_digest`, `changes`, `changes_many`, `stable_between`, `edges`, `first_edge_after`, and `time_to_cycle` reject times outside the waveform with `time_out_of_range`
