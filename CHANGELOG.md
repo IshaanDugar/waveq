@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `render_waveform`: draw a few signals (bit-selects allowed) over up to 128 clock cycles, sampled like `find_times`, as a fixed-width text timing diagram to show inline or as WaveDrom JSON that renders as SVG. `decode={"instr": "rv32"}` shows an instruction bus as RISC-V assembly (RV32I, M, Zicsr; custom opcodes labelled), checked against GNU objdump on 92,449 instructions
 - Conditions (in `find_times`, `pair_events`, `check_property`, `histogram`) compare a signal with another signal (`{"signal": "rs1", "op": "!=", "other": "q_rm"}`), use `<`, `<=`, `>`, `>=`, an optional `mask` and `signed` compare, and bit-selects by declared index (`data[7:4]`, `data[3]`); only the selected, unmasked bits need to be known. CLI: `SIGNAL!=@OTHER`, `SIGNAL&MASK>=VALUE`
 - Output modes on `find_times`, `pair_events`, `changes`, `changes_many` and `edges`: `count`, `summary` (count, first/last, per-payload distinct/min/max/top values, a few examples), `table` (columns + rows, short names) and `rows` (the previous shape). Over MCP, `find_times` and `pair_events` default to `summary` and the change/edge lists to `table`; the engine and CLI keep `rows`
 - `check_property`: an offline implication over clock cycles. Whenever the antecedent holds, consequent conditions must hold within a delay window (`##3`, `##[1:4]`, `##[1:$]`) and/or `consequent_stable` signals must keep their value; returns checked, passed and violation counts with the first violations and their values. CLI `waveq check`
@@ -38,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Performance
 
+- Index build about 7 to 29% faster and the cache about 15% smaller: the parse loop keeps value ids instead of strings and inlines change recording, and the unused unique index on interned values is gone. Stored rows and query plans are unchanged
 - Index builds about 10% faster: value ids are looked up once per change, batches are checked once per timestep, and scalar and vector values are canonicalised by table lookup
 - `window_digest` gathers values and counts for all signals in a fixed number of batched queries instead of several per signal (~5x faster in the benchmark)
 - `values_at` reads all held values in one query
@@ -49,6 +51,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `check_property` no longer reports `pass` when no antecedent could be decided: if every window runs past the end of the dump the status is `inconclusive`, and a `pass` summary now counts only decided cycles and says how many were undecided
+- MCP tool calls with an unknown or missing argument fail with `bad_arguments` instead of silently using a default (a typo such as `mdoe` used to fall back to the default mode)
+- A boolean time (`true`) is rejected instead of being read as tick 1
+- Signals whose names differ only in case (`tb.sig`, `tb.SIG`) resolve by their exact path; a case-insensitive match to both stays `ambiguous_signal`
+- The MCP server reads and writes UTF-8 on stdio, so non-ASCII paths work on Windows
+- JSON-RPC batch arrays get a `-32600` error instead of no response
+- `x_report` on a time-window cache reports an unknown stretch as starting at the window start, not 0
+- VCD body parsing is token-based: several value changes on one line, and a `$dumpvars ... $end` block on one line, are no longer dropped
+- Every trigger of an `event` variable is recorded, not only the first
+- Vector values shorter than the declared width are left-extended (IEEE 1364), so `b0` and `b00000000` are the same value instead of a change
+- String (`s`) values keep their case and are never flagged x/z
+- VHDL 9-state values (`u w l h -`) are kept: `u`, `w` and `-` count as unknown, `l`/`h` as 0/1, including in bit-select conditions
+- A timestamp that goes backwards fails with `time_not_monotonic` instead of building a wrong cache
+- A value change for an id code no `$var` declares fails with `unknown_id_code` instead of being dropped; a string value with unescaped spaces is kept whole (the id code is the next declared one), and one with no id code fails with `malformed_value`
+- `$dumpoff` periods are recorded; `x_report` says when dumping was off (`dumping_on`, `began_during_dumpoff`) instead of presenting the placeholder x values as real unknowns
+- Cache schema version 4: existing caches rebuild automatically
 - The MCP tool table listed `define_clock`, `time_to_cycle`, `cycle_to_time`, `values_at_cycle` and `changes_by_cycle` twice; the second copy of `values_at_cycle` dropped the `sample` option, so MCP clients never saw it
 - MCP `initialize` negotiates the protocol version: it echoes a version it supports and otherwise answers with its latest, instead of echoing anything
 - `window_digest` matches `scope` on whole path segments like the other scope tools (`u_apb` no longer matches `u_apb2`), and an unknown scope fails with `scope_not_found`
@@ -65,6 +83,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Fewer tokens per answer, same exact information:
+  - times print in the largest unit that keeps them exact integers (`5us`, `4995ns`, not `5000000ps`); every form still parses back to the same tick
+  - `value_at` / `values_at` give one exact `value` (0/1/x/z, `0x` hex for a known vector, else the raw VCD text) plus `int_value` for known vectors; the separate `hex` and the duplicate `held_*_tick` fields are gone, and `values_at` items no longer repeat the query time. `window_digest` start/end values use the same form
+  - `window_digest` and `activity` rows drop the tick copies of their times; MCP `activity` lists 20 signals by default (was 50)
+  - `tools/list` no longer repeats the same generic `outputSchema` on every tool (about 2,300 tokens per session)
 - Licensed under the GNU AGPL-3.0-or-later
 - Cache schema version bumped to 3; existing caches are rebuilt automatically on next use
 

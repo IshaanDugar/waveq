@@ -14,6 +14,7 @@ _TIME_UNITS = {
     "ms": Fraction(1, 10**3),
     "s": Fraction(1, 1),
 }
+_LARGER_UNIT = {"fs": "ps", "ps": "ns", "ns": "us", "us": "ms", "ms": "s"}
 
 @dataclass(frozen=True)
 class Timescale:
@@ -27,9 +28,12 @@ class Timescale:
         return Fraction(self.number, 1) * _TIME_UNITS[self.unit]
 
     def format_tick(self, tick: int) -> str:
-        # VCD ticks are integer multiples of the timescale. Prefer native units.
-        native = tick * self.number
-        return f"{native}{self.unit}"
+        # VCD ticks are integer multiples of the timescale. Use the largest unit that keeps the value an
+        # exact integer (5000000ps -> 5us, 4995000ps -> 4995ns): shorter to read, never rounded.
+        value, unit = tick * self.number, self.unit
+        while value and value % 1000 == 0 and unit in _LARGER_UNIT:
+            value, unit = value // 1000, _LARGER_UNIT[unit]
+        return f"{value}{unit}"
 
 _TIME_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:\s*([a-zA-Z]+))?\s*$")
 
@@ -55,7 +59,7 @@ def parse_time_to_ticks(value: str | int, timescale: Timescale, *, allow_nearest
     converted through Fraction arithmetic and rejected unless exactly
     representable, unless allow_nearest=True.
     """
-    if isinstance(value, int):
+    if isinstance(value, int) and not isinstance(value, bool):
         return value
     if not isinstance(value, str):
         raise ValueError("time must be a string or integer tick")

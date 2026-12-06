@@ -25,7 +25,8 @@ Built for students, hobbyists and open-source hardware projects (cocotb, Verilat
 **Claude Code** (plugin with the MCP server and a debugging skill):
 
 ```text
-/plugin install waveq --marketplace IshaanDugar/waveq
+/plugin marketplace add IshaanDugar/waveq
+/plugin install waveq@waveq
 ```
 
 **Any MCP client**, with [uv](https://docs.astral.sh/uv/) (nothing to install by hand):
@@ -93,7 +94,7 @@ See [AGENTS.md](AGENTS.md) for the recommended tool workflow.
 - Parse VCD/VCD.GZ into a reusable local SQLite cache
 - Resolve fuzzy signal names to exact hierarchical paths
 - Query values at a time, changes in a window, edges, and stability
-- Summarize a debug window with `window_digest` instead of raw dumps
+- Summarize a debug window with `window_digest` instead of raw dumps, and draw it with `render_waveform` (text timing diagram or WaveDrom)
 - Find when conditions held with `find_times` — e.g. every cycle where `valid==1 && ready==1` at a rising clock edge — and sample the payload (address, data) of each match in the same call
 - Conditions compare a signal with a constant **or with another signal** (`rs1 != q_rm`), with `== != < <= > >=`, masks, signed compares and bit-selects (`data[7:4]`)
 - Ask for a number instead of a dump: `mode="count"`, `"summary"` (count, first/last, payload stats, 3 examples), `"table"` (columns + rows with short names) or `"rows"`
@@ -151,6 +152,7 @@ Recommended agent workflow:
 | `edges` / `first_edge_after` | Precomputed edge facts |
 | `stable_between` | Held-value check over a range |
 | `window_digest` | Compact "what changed here?" summary |
+| `render_waveform` | Draw a few signals over N clock cycles: a text timing diagram to show inline, or WaveDrom JSON; `decode={"instr": "rv32"}` shows RISC-V assembly |
 | `find_times` | When/whether conditions held: time intervals, or clock cycles (sampled before the edge), optionally with each match's payload values |
 | `check_property` | Offline assertion: whenever the antecedent holds, the consequent follows within `##[m:n]` or signals stay stable; counts and first violations |
 | `histogram` | Value coverage per clock cycle, with optional conditions and bins |
@@ -223,7 +225,7 @@ python benchmarks/benchmark_waveq.py --output reports
 |------|---------:|--------:|--------:|-----------:|---------------:|----------------:|------------:|
 | small | 45 KB | 32 | 6,871 | 0.06 ms | 0.49 ms | 5.6 ms | 1.6 ms |
 | medium | 12.6 MB | 128 | 92,815 | 0.06 ms | 0.47 ms | 6.1 ms | 1.5 ms |
-| large | 55.0 MB | 32 | 6,871 | 0.06 ms | 0.47 ms | 5.9 ms | 1.4 ms |
+| padded | 55.0 MB | 32 | 6,871 | 0.06 ms | 0.47 ms | 5.9 ms | 1.4 ms |
 
 ### Index build cost (one-time per VCD)
 
@@ -231,9 +233,10 @@ python benchmarks/benchmark_waveq.py --output reports
 |------|---------------------:|------------------------------|-------------------:|
 | small | 72 ms | yes (auto-indexed) | 57 ms |
 | medium | 27 ms | no (metadata only) | 672 ms |
-| large | 32 ms | no (metadata only) | 148 ms |
+| padded | 32 ms | no (metadata only) | 148 ms |
+| realistic SoC ([`realistic_vcd.py`](benchmarks/realistic_vcd.py)) 34 MB | | no (metadata only) | about 16 s |
 
-Large files stay metadata-only at configure time — you pay for indexing only when you need it.
+The padded case is the small dump plus 55 MB of `$comment` blocks: it measures file-size overhead, not a large design. Build time grows with the number of value changes, so a real 34 MB dump takes about 16 s to index once. Large files stay metadata-only at configure time — you pay for indexing only when you need it.
 
 ### Why this matters for AI-assisted debug
 
@@ -300,9 +303,6 @@ docs/install/    MCP client setup guides
 GNU Affero General Public License v3.0 or later — see [LICENSE](LICENSE).
 
 WaveQ is free for everyone to use, study, change and share. If you distribute a modified version, or run one as a service for others, you must publish your source under the same license.
-
-Originally developed by Ishaan Dugar during an internship at Ambiq Micro. Ambiq Micro is not the author or maintainer of this project.
-
 ## Contributing
 
 Issues and pull requests welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

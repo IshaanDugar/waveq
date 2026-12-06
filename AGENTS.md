@@ -15,7 +15,7 @@ Preferred flow:
    - `check_property` for rules: `antecedent` conditions, then `consequent` within `delay` (`##3`, `##[1:4]`, `##[1:$]`) or `consequent_stable` signals. It returns checked/violation counts and the first violations.
    - `histogram` for coverage of a value per cycle (`when=`, `bins=`).
    - `pair_events` for request→response latency and lost requests.
-6. Near a failure time, start with `explain_time(time, scope=..., cycles=2)`: what changed nearest that time plus what is X there. `window_digest` gives a wider view.
+6. Near a failure time, start with `explain_time(time, scope=..., cycles=2)`: what changed nearest that time plus what is X there. `window_digest` gives a wider view, and `render_waveform(signals, clock, start_cycle, cycles)` draws the signals cycle by cycle (text diagram, or `format="wavedrom"` for WaveDrom JSON) when the user should see it.
    With a clock, `find_times` samples just before each edge (flip-flop view); pass `sample="at"` for the post-edge value. `values_at_cycle` reads at the edge by default; pass `sample="before"` to see what `find_times` saw.
 7. Other debug helpers: `x_report` (X origin), `activity` with `ignore=[clock]` (hangs), `state_transitions` (FSMs), `first_divergence` / `diff_summary` against a second run (failing seed, mutant).
 8. Treat `ok: false` as a hard failure. Do not continue as though the query succeeded.

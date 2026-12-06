@@ -85,7 +85,7 @@ The data tables are `WITHOUT ROWID` with primary keys that start at `signal_id`,
 - **MCP server** (`waveq/mcp_server.py`, `python -m waveq.mcp_server` or `waveq mcp`): JSON-RPC over stdio, `tools/list` with input and output schemas, server instructions that steer agents to the batch and debug tools.
 - **CLI** (`waveq/cli.py`): one subcommand per tool family, JSON output, exit code 1 on `ok: false`.
 
-## The 31 MCP tools
+## The 32 MCP tools
 
 | Group | Tools | What they answer |
 |---|---|---|
@@ -93,7 +93,7 @@ The data tables are `WITHOUT ROWID` with primary keys that start at `signal_id`,
 | Names | `resolve_signals`, `list_scopes`, `set_scope`, `define_alias` | which exact signal did you mean; browse the hierarchy (metadata only); short names that answers use |
 | Values | `value_at`, `values_at`, `changes`, `changes_many`, `stable_between` | value held at a time (with the run it sits in); changes in a window; did it change |
 | Edges | `edges`, `first_edge_after` | rises, falls, x/z entries and exits |
-| Overview | `window_digest` | what changed around a failure time, signal by signal |
+| Overview | `window_digest`, `render_waveform` | what changed around a failure time, signal by signal; a picture of a few signals over N cycles (text timing diagram or WaveDrom JSON) |
 | Search | `find_times` | when did all these conditions hold (constants or other signals, ordering, masks, bit-selects), as intervals or clock cycles, with optional payload values; as a count, summary, table or rows |
 | Checks | `check_property`, `histogram` | does a rule hold on every cycle (counts and first violations); value coverage per cycle |
 | Cycles | `define_clock`, `time_to_cycle`, `cycle_to_time`, `values_at_cycle`, `changes_by_cycle` | work in clock cycles instead of ticks |

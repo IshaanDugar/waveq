@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .db import CLOCK_EDGE_KINDS, EDGE_KINDS
-from .engine import CONFIGURE_INDEX_MODES, FIND_OPS, FIND_SAMPLES, OUTPUT_MODES, WaveQEngine, fail
+from .engine import CONFIGURE_INDEX_MODES, FIND_OPS, FIND_SAMPLES, OUTPUT_MODES, DECODERS, RENDER_FORMATS, WaveQEngine, fail
 
 SERVER_INSTRUCTIONS = (
     "Use WaveQ to inspect VCD waveforms. First call configure_waveform. Large VCDs configure metadata only; call build_index before indexed queries "
@@ -22,7 +22,7 @@ SERVER_INSTRUCTIONS = (
     "find_times conditions compare a signal (or bit-select like data[7:4]) with a constant or with another signal via other=, "
     "using == != < <= > >=, with optional mask and signed. "
     "check_property checks an implication over clock cycles (antecedent |-> ##[m:n] consequent, or consequent_stable) and returns only counts and the first violations. "
-    "histogram counts a signal's values per cycle (coverage). explain_time summarizes what changed around one time plus x/z there. "
+    "histogram counts a signal's values per cycle (coverage). explain_time summarizes what changed around one time plus x/z there. render_waveform draws signals cycle by cycle to show the user. "
     "For debugging: list_scopes, x_report (X origin), activity (where a hang went quiet), state_transitions (FSMs), pair_events (latency, lost requests). "
     "first_divergence and diff_summary compare with a second VCD (passing vs failing run, or a mutant). "
     "Use define_clock before cycle-based queries. WaveQ reports observed waveform facts; check_property is evidence over the dump, not a formal proof."
@@ -224,7 +224,7 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], dict[str,
         "Offline assertion over clock cycles. Whenever all antecedent conditions hold on a cycle, the consequent must follow: consequent conditions "
         "hold on some cycle in the delay window (SVA |-> ##[m:n]; delay 3, ##3, ##[1:3], ##[1:$]; default 0 = same cycle), and/or consequent_stable "
         "signals keep their antecedent-cycle value through cycle +n (default 1 = next cycle). Returns checked/violation counts and the first violations "
-        "with values; status pass, violated, or vacuous. Call define_clock first.",
+        "with values; status pass, violated, inconclusive (every window runs past the dump end), or vacuous. Call define_clock first.",
         _schema({
             "clock": _str("Clock signal"),
             "antecedent": _conditions("Conditions that trigger the check"),
@@ -283,6 +283,17 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], dict[str,
         _schema({"signals": _arr("Signals"), "clock": _str("Clock signal"), "cycle_index": _int("Cycle index"), "edge": _CLOCK_EDGE, "sample": _enum("at (default) or before the edge", FIND_SAMPLES)}, ["signals", "clock", "cycle_index"]),
         lambda a: ENGINE.values_at_cycle(list(a["signals"]), a["clock"], int(a["cycle_index"]), a.get("edge", "rise"), a.get("sample", "at")),
     ),
+    "render_waveform": (
+        "Show a waveform: a few signals over consecutive clock cycles, one value per cycle (sampled before each edge by default, like find_times). "
+        "format=text gives a fixed-width timing diagram to paste in your answer; wavedrom gives WaveDrom JSON that renders as SVG; both gives both. "
+        "Signals may be bit-selects (data[7:4]); decode={\"instr\": \"rv32\"} shows an instruction bus as RISC-V assembly. Up to 128 cycles per call; page with start_cycle. Call define_clock first.",
+        _schema({"signals": _arr("Signals to draw (up to 32)"), "clock": _str("Clock signal"), "start_cycle": _int("First cycle index", 0),
+                 "cycles": _int("Number of cycles (max 128)", 32), "edge": _CLOCK_EDGE, "sample": _enum("before (default) or at the edge", FIND_SAMPLES),
+                 "format": _enum("text (default), wavedrom or both", RENDER_FORMATS),
+                 "decode": {"type": "object", "additionalProperties": {"type": "string", "enum": list(DECODERS)},
+                            "description": "Show a signal's values decoded, keyed by its name in signals: {\"instr\": \"rv32\"} shows RISC-V assembly (RV32IM + Zicsr)"}}, ["signals", "clock"]),
+        lambda a: ENGINE.render_waveform(list(a["signals"]), a["clock"], int(a.get("start_cycle", 0)), int(a.get("cycles", 32)), a.get("edge", "rise"), a.get("sample", "before"), a.get("format", "text"), a.get("decode")),
+    ),
     "changes_by_cycle": (
         "Return one signal's changes between two clock cycle indices.",
         _schema({"signal": _str("Signal"), "clock": _str("Clock signal"), "start_cycle": _int("Start cycle"), "end_cycle": _int("End cycle"), "edge": _CLOCK_EDGE, "limit": _int("Max rows", 200)}, ["signal", "clock", "start_cycle", "end_cycle"]),
@@ -302,8 +313,8 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], dict[str,
     "activity": (
         "Per-signal change counts and last-change times after start, plus idle signals. Use to find where a hung design went quiet; "
         "pass free-running clocks in ignore.",
-        _schema({"start": _str("Optional window start (changes strictly after it count)"), "end": _str("Optional window end"), "scope": _str("Optional scope"), "ignore": _arr("Signals to exclude, e.g. clocks"), "limit": _int("Max signals per list", 50)}),
-        lambda a: ENGINE.activity(a.get("start"), a.get("end"), a.get("scope"), a.get("ignore"), int(a.get("limit", 50))),
+        _schema({"start": _str("Optional window start (changes strictly after it count)"), "end": _str("Optional window end"), "scope": _str("Optional scope"), "ignore": _arr("Signals to exclude, e.g. clocks"), "limit": _int("Max signals per list", 20)}),
+        lambda a: ENGINE.activity(a.get("start"), a.get("end"), a.get("scope"), a.get("ignore"), int(a.get("limit", 20))),
     ),
     "state_transitions": (
         "FSM-style summary of one signal: from->to transition counts with first/last times, and time spent in each value.",
@@ -373,8 +384,9 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], dict[str,
 
 
 def tool_descriptions() -> list[dict[str, Any]]:
-    result_schema = {"type": "object", "properties": {"ok": {"type": "boolean"}, "status": {"type": "string"}, "summary": {"type": "string"}, "data": {"type": "object"}, "confidence": {"type": "number"}, "limitations": {"type": "array", "items": {"type": "string"}}}, "required": ["ok", "status", "summary"]}
-    return [{"name": name, "description": desc, "inputSchema": input_schema, "outputSchema": result_schema} for name, (desc, input_schema, _handler) in TOOLS.items()]
+    # No outputSchema: it was the same generic envelope on every tool (~2.3k tokens per session) and told
+    # clients nothing; every result is {ok, status, summary, data, confidence, limitations}.
+    return [{"name": name, "description": desc, "inputSchema": input_schema} for name, (desc, input_schema, _handler) in TOOLS.items()]
 
 
 def to_tool_result(result: dict[str, Any]) -> dict[str, Any]:
@@ -382,7 +394,20 @@ def to_tool_result(result: dict[str, Any]) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "structuredContent": result, "isError": not bool(result.get("ok"))}
 
 
+def _argument_error(name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """A misspelled or missing argument must fail, not fall back to a default."""
+    schema = TOOLS[name][1]
+    unknown = sorted(set(arguments) - set(schema["properties"]))
+    missing = [k for k in schema["required"] if k not in arguments]
+    if not unknown and not missing:
+        return None
+    parts = ([f"unknown argument(s) {', '.join(unknown)}"] if unknown else []) + ([f"missing required {', '.join(missing)}"] if missing else [])
+    return fail("bad_arguments", f"{name}: {'; '.join(parts)}", {"unknown": unknown, "missing": missing, "allowed": sorted(schema["properties"])})
+
+
 def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request: expected one JSON-RPC object (batches are not supported)"}}
     if "id" not in msg:
         return None
     msg_id = msg.get("id")
@@ -403,6 +428,9 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
             arguments = params.get("arguments") or {}
             if name not in TOOLS:
                 return {"jsonrpc": "2.0", "id": msg_id, "result": to_tool_result(fail("unknown_tool", f"unknown tool: {name}"))}
+            bad = _argument_error(name, arguments)
+            if bad:
+                return {"jsonrpc": "2.0", "id": msg_id, "result": to_tool_result(bad)}
             try:
                 result = TOOLS[name][2](arguments)
             except Exception as exc:
@@ -414,6 +442,9 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def serve() -> int:
+    # MCP stdio is UTF-8; the Windows default (cp1252) mangles non-ASCII paths and can fail on output.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     for line in sys.stdin:
         if not line.strip():
             continue

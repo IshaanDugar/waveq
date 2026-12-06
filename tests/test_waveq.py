@@ -59,8 +59,8 @@ class WaveQEngineTests(unittest.TestCase):
         r = self.engine.value_at("tb.valid", "16ns")
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["data"]["value"], "1")
-        self.assertEqual(r["data"]["held_from_tick"], 15)
-        self.assertEqual(r["data"]["held_until_tick_exclusive"], 40)
+        self.assertEqual(r["data"]["held_from_time"], self.engine.format_tick(15))
+        self.assertEqual(r["data"]["held_until_time_exclusive"], self.engine.format_tick(40))
 
     def test_values_at_batch_is_strict(self) -> None:
         r = self.engine.values_at(["tb.u_apb.psel", "tb.u_apb.penable", "paddr"], "30ns")
@@ -68,7 +68,7 @@ class WaveQEngineTests(unittest.TestCase):
         values = {item["signal"]: item["value"] for item in r["data"]["values"]}
         self.assertEqual(values["tb.u_apb.psel"], "1")
         self.assertEqual(values["tb.u_apb.penable"], "1")
-        self.assertEqual(values["tb.u_apb.paddr [7:0]"], "b00100000")
+        self.assertEqual(values["tb.u_apb.paddr [7:0]"], "0x20")
 
     def test_values_at_does_not_false_pass_missing_signal(self) -> None:
         r = self.engine.values_at(["tb.valid", "definitely_missing"], "20ns")
@@ -308,7 +308,7 @@ class StrictnessRegressionTests(unittest.TestCase):
             r = self.engine.value_at(name, "30ns")
             self.assertTrue(r["ok"], (name, r))
             self.assertEqual(r["data"]["signal"], "tb.u_apb.paddr [7:0]")
-            self.assertEqual(r["data"]["value"], "b00100000")
+            self.assertEqual(r["data"]["value"], "0x20")
 
     def test_cache_records_package_version(self) -> None:
         from waveq import __version__
@@ -346,7 +346,7 @@ class BatchedQueryTests(unittest.TestCase):
                 changes = e.changes(name, a, b, limit=10000)["data"]["changes"]
                 self.assertEqual(s["change_count"], len(changes), (center, name))
                 self.assertEqual(s["edge_count"], len(e.edges(name, start=a, end=b, limit=10000)["data"]["edges"]), (center, name))
-                self.assertEqual(s["first_change_tick"], changes[0]["tick"] if changes else None)
+                self.assertEqual(s["first_change_time"], changes[0]["time"] if changes else None)
                 self.assertEqual(s["start_value"], e.value_at(name, a)["data"]["value"])
                 self.assertEqual(s["end_value"], e.value_at(name, b)["data"]["value"])
 
@@ -364,7 +364,8 @@ class BatchedQueryTests(unittest.TestCase):
             self.assertTrue(batch["ok"], batch)
             self.assertEqual([v["signal"] for v in batch["data"]["values"]], [self.engine.value_at(n, tick)["data"]["signal"] for n in names])
             for name, got in zip(names, batch["data"]["values"]):
-                self.assertEqual(got, self.engine.value_at(name, tick)["data"])
+                single = self.engine.value_at(name, tick)["data"]
+                self.assertEqual(got, {k: v for k, v in single.items() if k not in ("tick", "time")})
 
 
 class FindTimesTests(unittest.TestCase):
@@ -384,7 +385,8 @@ class FindTimesTests(unittest.TestCase):
             good = True
             for c in conditions:
                 v = self.engine.value_at(c["signal"], tick)["data"]
-                row = {"has_x": v["has_x"], "has_z": v["has_z"], "int_value": v["int_value"]}
+                known_bit = v["value"] if v["value"] in ("0", "1") else None
+                row = {"has_x": v["has_x"], "has_z": v["has_z"], "int_value": v.get("int_value", known_bit)}
                 width = self.engine.get_signal(c["signal"]).width
                 good = good and compile_condition(c.get("op", "=="), c["value"], width)(row)
             if good:
@@ -521,7 +523,7 @@ $end
 """)
         self.assertTrue(r["ok"], r)
         self.assertEqual(e.value_at("tb.a", "5ns")["data"]["value"], "0")
-        self.assertEqual(e.value_at("tb.bus", "5ns")["data"]["value"], "b0000")
+        self.assertEqual(e.value_at("tb.bus", "5ns")["data"]["value"], "0x0")
         self.assertEqual(e.value_at("tb.a", "10ns")["data"]["value"], "1")
 
     def test_multiline_and_packed_header_directives(self) -> None:
@@ -546,7 +548,7 @@ b00000001 "
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["data"]["timescale"], "10ps")
         self.assertEqual(r["data"]["signal_count"], 2)
-        self.assertEqual(e.value_at("tb.core.data", "0ps")["data"]["value"], "b00000001")
+        self.assertEqual(e.value_at("tb.core.data", "0ps")["data"]["value"], "0x01")
         self.assertEqual(e.value_at("tb.clk", "10ps")["data"]["value"], "1")
 
     def test_missing_enddefinitions_fails(self) -> None:
@@ -743,7 +745,7 @@ class DebugToolTests(unittest.TestCase):
         self.assertEqual([m["cycle_index"] for m in r["data"]["matches"]], [1, 2, 5])
         for m in r["data"]["matches"]:
             ref = self.engine.values_at(["tb.bus.id", "tb.bus.st"], m["sample_tick"])["data"]["values"]
-            self.assertEqual(list(m["values"].values()), [v["hex"] for v in ref])
+            self.assertEqual(list(m["values"].values()), [v["value"] for v in ref])
         intervals = self.engine.find_times([{"signal": "tb.bus.req", "value": "1"}], payload=["tb.bus.id"])
         self.assertEqual([(m["start_tick"], m["values"]["tb.bus.id [1:0]"]) for m in intervals["data"]["matches"]], [(10, "0x1"), (50, "0x3")])
         self.assertEqual(self.engine.find_times([{"signal": "tb.bus.req", "value": "1"}], payload=["nope"])["status"], "bad_payload")
@@ -1117,7 +1119,7 @@ class FormatTests(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         self.assertEqual(self.engine.value_at("top.clk", 5)["data"]["value"], "1")
         self.assertEqual(self.engine.value_at("top.data", 5)["data"]["value"], "b01zx")
-        self.assertEqual(self.engine.value_at("top.data", 10)["data"]["hex"], "0xf")
+        self.assertEqual(self.engine.value_at("top.data", 10)["data"]["value"], "0xf")
         self.assertEqual([e["kind"] for e in self.engine.edges("top.clk")["data"]["edges"]], ["x_exit", "rise", "fall"])
 
     def test_fst_goes_through_converter_and_is_reused(self) -> None:

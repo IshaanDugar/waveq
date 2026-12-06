@@ -24,6 +24,8 @@ _CMP: dict[str, Callable[[int, int], bool]] = {
 }
 _BITSEL_RE = re.compile(r"^(.*?)\s*\[\s*(\d+)\s*(?::\s*(\d+)\s*)?\]$")
 _DECLARED_RANGE_RE = re.compile(r"\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*$")
+# VHDL 9-state bits: l/h are weak 0/1; u, w and - are unknown like x.
+_NINE_STATE = str.maketrans({"l": "0", "h": "1", "u": "x", "w": "x", "-": "x"})
 
 Value = tuple[Any, bool, bool]  # (int | None, has_x, has_z)
 
@@ -111,6 +113,7 @@ class Operand:
         if self.mask is not None:
             m = self.mask
             sel = "".join(ch if (m >> (len(sel) - 1 - i)) & 1 else "0" for i, ch in enumerate(sel))
+        sel = sel.translate(_NINE_STATE)
         has_x, has_z = "x" in sel, "z" in sel
         if has_x or has_z:
             return None, has_x, has_z

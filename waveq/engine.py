@@ -6,6 +6,7 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
+import json
 import re
 import sqlite3
 import time
@@ -24,6 +25,7 @@ from .db import (
 )
 from .conditions import FIND_OPS, Condition, Operand, declared_offsets, parse_delay, parse_number, split_bit_select
 from .db import default_cache_dir_for
+from .rv32 import decode_rv32
 from .formats import prepare_source
 from .timeparse import Timescale, parse_radius_to_ticks, parse_time_to_ticks
 
@@ -32,6 +34,10 @@ from .timeparse import Timescale, parse_radius_to_ticks, parse_time_to_ticks
 _SQL_CHUNK = 500
 
 FIND_SAMPLES = ("before", "at")
+RENDER_FORMATS = ("text", "wavedrom", "both")
+RENDER_MAX_CYCLES = 128
+RENDER_MAX_SIGNALS = 32
+DECODERS = {"rv32": decode_rv32}
 CONFIGURE_INDEX_MODES = ("auto", "full", "metadata")
 # How much a list-returning tool sends back: count only; count + stats + a few examples;
 # compact columns/rows with short names; or the full per-row objects.
@@ -686,7 +692,7 @@ class WaveQEngine:
     def get_signal(self, name: str, *, require_indexed: bool = True) -> SignalRef | dict[str, Any]:
         """Resolve a name to one signal. With a subset index, a signal outside it fails with
         signal_not_indexed instead of reading as a signal that never changed."""
-        key = name.strip().lower()
+        key = name.strip()  # case-sensitive: Verilog names tb.sig and tb.SIG are different signals
         sig = self._sig_cache.get(key)
         if sig is None:
             sig = self._lookup_signal(name)
@@ -724,6 +730,9 @@ class WaveQEngine:
         if len(rows) == 1:
             return SignalRef.from_row(rows[0])
         if len(rows) > 1:
+            exact_case = [r for r in rows if r["full_path"] == name.strip() or f"{r['scope']}.{r['leaf']}" == name.strip()]
+            if len(exact_case) == 1:
+                return SignalRef.from_row(exact_case[0])
             q = name.strip().lower()
             exact_full = [r for r in rows if r["full_path_lc"] == q]
             if len(exact_full) == 1:
@@ -810,7 +819,8 @@ class WaveQEngine:
             row = self._held_rows([sig.signal_id], tick).get(sig.signal_id)
             if not row:
                 return fail("not_found", f"No value recorded for {sig.full_path} at {self.format_tick(tick)}")
-            return ok("ok", f"{sig.full_path}={row['raw_value']} at {self.format_tick(tick)}", self._value_data(sig, tick, row))
+            data = {"tick": tick, "time": self.format_tick(tick), **self._value_data(sig, row)}
+            return ok("ok", f"{self._name(sig)}={data['value']} at {data['time']}", data)
         except Exception as exc:
             return fail("value_at_failed", str(exc))
 
@@ -836,21 +846,19 @@ class WaveQEngine:
             out.update((int(r["signal_id"]), r) for r in rows)
         return out
 
-    def _value_data(self, sig: SignalRef, tick: int, row: sqlite3.Row) -> dict[str, Any]:
-        return {
-            "signal": self._name(sig),
-            "tick": tick,
-            "time": self.format_tick(tick),
-            "value": row["raw_value"],
-            "int_value": row["int_value"],
-            "hex": hex_of(row["int_value"], sig.width) if sig.width > 1 else None,
+    def _value_data(self, sig: SignalRef, row: sqlite3.Row) -> dict[str, Any]:
+        # One exact form per fact: value is 0/1/x/z, 0x-hex for a known vector, else the raw VCD text
+        # (bits with x/z, strings, reals); int_value is the decimal of a known vector.
+        out: dict[str, Any] = {"signal": self._name(sig), "value": display_value(row, sig.width)}
+        if sig.width > 1 and row["int_value"] is not None:
+            out["int_value"] = row["int_value"]
+        out.update({
             "has_x": bool(row["has_x"]),
             "has_z": bool(row["has_z"]),
-            "held_from_tick": int(row["start_tick"]),
-            "held_until_tick_exclusive": int(row["end_tick"]),
             "held_from_time": self.format_tick(int(row["start_tick"])),
             "held_until_time_exclusive": self.format_tick(int(row["end_tick"])),
-        }
+        })
+        return out
 
     def values_at(self, signals: list[str], time_value: str | int) -> dict[str, Any]:
         try:
@@ -878,7 +886,7 @@ class WaveQEngine:
                 if row is None:
                     errors.append({"signal": name, "status": "not_found", "summary": f"No value recorded for {sig.full_path} at {self.format_tick(tick)}", "data": {}})
                 else:
-                    values.append(self._value_data(sig, tick, row))
+                    values.append(self._value_data(sig, row))
             if errors:
                 return fail("partial_failure", "One or more signal lookups failed", {"tick": tick, "time": self.format_tick(tick), "values": values, "errors": errors})
             return ok("ok", f"Read {len(values)} signal value(s) at {self.format_tick(tick)}", {"tick": tick, "time": self.format_tick(tick), "values": values})
@@ -1238,12 +1246,10 @@ class WaveQEngine:
                         "width": sig.width,
                         "change_count": int(stats["n"]) if stats else 0,
                         "edge_count": edge_counts.get(sig.signal_id, 0),
-                        "first_change_tick": first_tick,
                         "first_change_time": self.format_tick(first_tick) if first_tick is not None else None,
-                        "last_change_tick": last_tick,
                         "last_change_time": self.format_tick(last_tick) if last_tick is not None else None,
-                        "start_value": start_row["raw_value"] if start_row else None,
-                        "end_value": end_row["raw_value"] if end_row else None,
+                        "start_value": display_value(start_row, sig.width) if start_row else None,
+                        "end_value": display_value(end_row, sig.width) if end_row else None,
                     }
                 )
             data = {
@@ -1913,9 +1919,16 @@ class WaveQEngine:
                     (*chunk, tick),
                 ))
             entries = []
+            lo = self._lo()
+            # While dumping is off ($dumpoff) the simulator writes x for everything: not an observed unknown.
+            dumpoff = [(int(s), None if e is None else int(e)) for s, e in json.loads(self.meta.get("dumpoff_intervals") or "[]")]
+
+            def in_dumpoff(t: int) -> bool:
+                return any(s <= t and (e is None or t < e) for s, e in dumpoff)
+
             for sig, row in unknown:
                 if row["has_x"]:
-                    since = x_since.get(sig.signal_id, 0)
+                    since = x_since.get(sig.signal_id, lo)
                 else:
                     # z-only: walk back to the end of the last run with no z (exact even when x_enter masked z_enter).
                     r = con.execute(
@@ -1923,7 +1936,8 @@ class WaveQEngine:
                            WHERE r.signal_id=? AND r.start_tick<=? AND v.has_z=0""",
                         (sig.signal_id, tick),
                     ).fetchone()
-                    since = int(r[0]) if r and r[0] is not None and int(r[0]) <= tick else 0
+                    since = int(r[0]) if r and r[0] is not None and int(r[0]) <= tick else lo
+                since = max(since, lo)
                 entries.append({
                     "signal": self._name(sig),
                     "width": sig.width,
@@ -1932,7 +1946,8 @@ class WaveQEngine:
                     "has_z": bool(row["has_z"]),
                     "unknown_since_tick": since,
                     "unknown_since_time": self.format_tick(since),
-                    "unknown_since_start": since == 0,
+                    "unknown_since_start": since == lo,
+                    "began_during_dumpoff": in_dumpoff(since),
                 })
             entries.sort(key=lambda e: (e["unknown_since_tick"], e["signal"]))
             truncated = len(entries) > limit
@@ -1946,8 +1961,15 @@ class WaveQEngine:
                 "z_count": sum(1 for e in entries if e["has_z"]),
                 "signals": entries[:limit],
                 "truncated": truncated,
+                "dumping_on": not in_dumpoff(tick),
             }
-            limitations = ["unknown_since is when the current unknown stretch began; unknown_since_start means unknown since time 0", *subset_note]
+            limitations = ["unknown_since is when the current unknown stretch began; unknown_since_start means unknown since the first indexed tick (0, or the window start)", *subset_note]
+            off_note = ""
+            if not data["dumping_on"]:
+                off_note = "Dumping was off ($dumpoff) at this time, so these x values are placeholders, not observed unknowns. "
+                limitations.append("dumping was off ($dumpoff) at this time; the dump holds x for every signal, not real values")
+            elif any(e["began_during_dumpoff"] for e in entries):
+                limitations.append("began_during_dumpoff marks an unknown stretch that started while dumping was off; its true start is not recorded")
             if truncated:
                 limitations.append("result truncated at limit")
             if not entries:
@@ -1955,7 +1977,7 @@ class WaveQEngine:
             first = entries[0]
             return ok(
                 "ok",
-                f"{len(entries)} signal(s) hold x/z at {self.format_tick(tick)}; earliest: {first['signal']} since {first['unknown_since_time']}",
+                f"{off_note}{len(entries)} signal(s) hold x/z at {self.format_tick(tick)}; earliest: {first['signal']} since {first['unknown_since_time']}",
                 data,
                 limitations=limitations,
             )
@@ -2026,7 +2048,6 @@ class WaveQEngine:
                     {
                         "signal": self._name(s),
                         "change_count": stats[s.signal_id][0],
-                        "last_change_tick": stats[s.signal_id][1],
                         "last_change_time": self.format_tick(stats[s.signal_id][1]),
                         "end_value": end_value(s),
                     }
@@ -2323,6 +2344,115 @@ class WaveQEngine:
         ).fetchone()
         return int(row[0]) if row else None
 
+    def render_waveform(
+        self,
+        signals: list[str],
+        clock: str,
+        start_cycle: int = 0,
+        cycles: int = 32,
+        edge: str = "rise",
+        sample: str = "before",
+        format: str = "text",
+        decode: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """A picture of a few signals over consecutive clock cycles: one value per cycle, sampled like
+        find_times. format="text" is a fixed-width timing diagram to show inline; "wavedrom" is WaveDrom
+        JSON (renders as SVG); "both" returns both. decode={"instr": "rv32"} shows that signal's
+        values as RISC-V assembly."""
+        try:
+            need = self._index_required("runs")
+            if need:
+                return need
+            if format not in RENDER_FORMATS:
+                return fail("bad_format", f"format must be one of: {', '.join(RENDER_FORMATS)}", {"allowed": list(RENDER_FORMATS)})
+            if sample not in FIND_SAMPLES:
+                return fail("bad_sample", f"sample must be one of: {', '.join(FIND_SAMPLES)}", {"allowed": list(FIND_SAMPLES)})
+            if not signals or len(signals) > RENDER_MAX_SIGNALS:
+                return fail("bad_query", f"give 1 to {RENDER_MAX_SIGNALS} signals")
+            decode = dict(decode or {})
+            bad_decode = {k: v for k, v in decode.items() if k not in signals or v not in DECODERS}
+            if bad_decode:
+                return fail("bad_decode", f"decode maps a name from signals to one of: {', '.join(DECODERS)}", {"invalid": bad_decode, "allowed": list(DECODERS)})
+            clk = self._require_clock(clock, edge)
+            if isinstance(clk, dict):
+                return clk
+            ops: list[Operand] = []
+            for name in signals:
+                op = self._operand(str(name))
+                if isinstance(op, dict):
+                    return op
+                ops.append(op)
+            start_cycle, cycles = int(start_cycle), max(1, min(int(cycles), RENDER_MAX_CYCLES))
+            ticks = []
+            for cyc in range(start_cycle, start_cycle + cycles):
+                tick = self._cycle_tick(clk, edge, cyc)
+                if tick is None:
+                    break
+                ticks.append(tick)
+            if not ticks:
+                return fail("cycle_out_of_range", f"{self._name(clk)} has no {edge}-edge cycle {start_cycle} in the index", {"start_cycle": start_cycle})
+            end_cycle = start_cycle + len(ticks) - 1
+            limitations = [f"one value per cycle, sampled {'just before' if sample == 'before' else 'at'} each {edge} edge; changes between edges are not shown"]
+            if len(ticks) < cycles:
+                limitations.append(f"stopped at cycle {end_cycle}, the last {edge} edge in the index")
+            if int(cycles) > RENDER_MAX_CYCLES:
+                limitations.append(f"cycles capped at {RENDER_MAX_CYCLES}; page with start_cycle")
+
+            # Per signal, the value text in each cycle ("?" when there is no sample before the first edge).
+            ids = {op.signal_id for op in ops}
+            vals: list[list[str]] = [[] for _ in ops]
+            for tick in ticks:
+                st = tick - 1 if sample == "before" else tick
+                held = self._held_rows(ids, st) if st >= self._lo() else {}
+                for i, op in enumerate(ops):
+                    vals[i].append(self._operand_text(op, held[op.signal_id]) if op.signal_id in held else "?")
+            for i, name in enumerate(signals):
+                if str(name) in decode:
+                    fn = DECODERS[decode[str(name)]]
+                    vals[i] = [fn(int(v, 16)) if v.startswith("0x") else v for v in vals[i]]
+            # Rows carry the names the caller asked for (short, and bit-selects stay visible).
+            clk_name, sig_names = str(clock), [str(name) for name in signals]
+
+            data: dict[str, Any] = {"clock": self._name(clk), "edge": edge, "sample": sample, "start_cycle": start_cycle, "end_cycle": end_cycle,
+                                    "start_time": self.format_tick(ticks[0]), "end_time": self.format_tick(ticks[-1])}
+            if format in ("text", "both"):
+                w = max([len(str(end_cycle)), 3] + [len(v) for row in vals for v in row])
+                label_w = max(len("cycle"), *(len(n) for n in sig_names))
+                lines = [f"{'cycle':<{label_w}} | " + " ".join(f"{c:<{w}}" for c in range(start_cycle, end_cycle + 1))]
+                for name, op, row in zip(sig_names, ops, vals):
+                    cells = []
+                    for k, v in enumerate(row):
+                        if op.sel_width == 1 and v in ("0", "1"):
+                            cells.append(("‾" if v == "1" else "_") * w)
+                        elif op.sel_width == 1 or v in ("x", "z", "?"):
+                            cells.append(v * w)
+                        else:
+                            cells.append(f"{v:<{w}}" if k == 0 or v != row[k - 1] else "." * w)
+                    lines.append(f"{name:<{label_w}} | " + " ".join(cells))
+                data["text"] = "\n".join(lines)
+            if format in ("wavedrom", "both"):
+                lanes: list[dict[str, Any]] = [{"name": clk_name, "wave": ("p" if edge == "rise" else "n") + "." * (len(ticks) - 1)}]
+                for name, op, row in zip(sig_names, ops, vals):
+                    wave, bus = [], []
+                    for k, v in enumerate(row):
+                        if k and v == row[k - 1]:
+                            wave.append(".")
+                        elif v in ("x", "z", "?"):
+                            wave.append("z" if v == "z" else "x")
+                        elif op.sel_width == 1:
+                            wave.append(v)
+                        else:
+                            wave.append("=")
+                            bus.append(v)
+                    lane: dict[str, Any] = {"name": name, "wave": "".join(wave)}
+                    if bus:
+                        lane["data"] = bus
+                    lanes.append(lane)
+                data["wavedrom"] = {"signal": lanes, "head": {"tick": start_cycle}}
+            return ok("ok", f"{len(ops)} signal(s) over cycles {start_cycle}..{end_cycle} of {self._name(clk)}", data, limitations=limitations)
+        except Exception as exc:
+            return fail("render_waveform_failed", str(exc))
+
     def check_property(
         self,
         clock: str,
@@ -2495,7 +2625,8 @@ class WaveQEngine:
             if stable_ops:
                 parts.append(f"$stable({', '.join(op.label for op in stable_ops)}) through +{'end' if d_hi is None else d_hi}")
             prop = f"{' && '.join(c.short() for c in ante)} |-> {' and '.join(parts)}"
-            status = "vacuous" if checked == 0 else ("violated" if violation_count else "pass")
+            # Antecedents whose window runs past the end are counted in checked but decide nothing.
+            status = "vacuous" if checked == 0 else ("violated" if violation_count else ("inconclusive" if passed == 0 else "pass"))
             data: dict[str, Any] = {
                 "property": prop,
                 "clock": self._name(clk),
@@ -2518,7 +2649,8 @@ class WaveQEngine:
             if skipped:
                 limitations.append(f"{len(skipped)} cycle(s) at the start had no pre-edge sample and were skipped")
             summary = {
-                "pass": f"Property holds on all {checked} antecedent cycle(s)",
+                "pass": f"Property holds on all {passed} decided antecedent cycle(s)" + (f"; {unresolved} undecided at the window end" if unresolved else ""),
+                "inconclusive": f"None of {checked} antecedent cycle(s) could be decided: each window runs past the end of the dump",
                 "violated": f"{violation_count} violation(s) in {checked} antecedent cycle(s); first at cycle {examples[0]['cycle'] if examples else '?'}",
                 "vacuous": "Antecedent never held in the window (vacuous)",
             }[status]

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Iterable, Iterator, TextIO
 import gzip
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -18,7 +19,9 @@ from .formats import is_native
 from .timeparse import Timescale
 
 # v3: same-value re-dumps are no longer stored as changes; header parsing is token-based.
-_SCHEMA_VERSION = 3
+# v4: body parsing is token-based; vectors are stored at declared width; strings keep their case;
+# 9-state values are kept; every event trigger is a change; $dumpoff intervals are in meta.
+_SCHEMA_VERSION = 4
 _UNIT_RE = re.compile(r"\b(1|10|100)\s*(fs|ps|ns|us|ms|s)\b", re.IGNORECASE)
 _INDEX_LEVELS = ("metadata", "changes", "runs", "edges")
 # Body directives whose contents are ordinary value changes; their closing $end is a no-op.
@@ -331,7 +334,7 @@ def _parse_header_stream(fh: TextIO) -> tuple[Timescale, list[SignalDef]]:
     return timescale, signal_defs
 
 
-_SCALAR = {"0": "0", "1": "1", "x": "x", "X": "x", "z": "z", "Z": "z"}
+_SCALAR = {ch: ch.lower() for ch in "01xXzZuUwWlLhH-"}  # 4-state plus VHDL 9-state (u w l h -)
 _VECTOR_KIND = {"b": "b", "B": "b", "r": "r", "R": "r", "s": "s", "S": "s"}
 
 
@@ -355,19 +358,21 @@ def _canonical_vector(kind: str, payload: str) -> str:
 
 
 def _value_flags(raw: str) -> tuple[int, int, str | None]:
-    lower = raw.lower()
-    has_x = 1 if "x" in lower else 0
-    has_z = 1 if "z" in lower else 0
+    if raw[:1] in ("r", "s"):
+        return 0, 0, None  # reals and strings are never x/z and have no integer value
+    bits = raw[1:] if raw[:1] == "b" else raw
+    # 9-state: u (uninitialized), w (weak unknown) and - (don't care) are unknown, like x;
+    # l / h are weakly driven 0 / 1.
+    has_x = 1 if ("x" in bits or "u" in bits or "w" in bits or "-" in bits) else 0
+    has_z = 1 if "z" in bits else 0
     int_value = None
-    try:
-        if lower in {"0", "1"}:
-            int_value = str(int(lower, 2))
-        elif lower.startswith("b") and not has_x and not has_z:
-            bits = lower[1:]
-            if bits:
-                int_value = str(int(bits, 2))
-    except ValueError:
-        int_value = None
+    if bits and not has_x and not has_z:
+        try:
+            if "l" in bits or "h" in bits:
+                bits = bits.replace("l", "0").replace("h", "1")
+            int_value = str(int(bits, 2))
+        except ValueError:
+            int_value = None
     return has_x, has_z, int_value
 
 
@@ -422,7 +427,7 @@ def _create_schema(con: sqlite3.Connection) -> None:
 
         CREATE TABLE values_interned (
             value_id INTEGER PRIMARY KEY,
-            raw_value TEXT NOT NULL UNIQUE,
+            raw_value TEXT NOT NULL,  -- unique by construction (interned in Python); nothing looks values up by text
             has_x INTEGER NOT NULL,
             has_z INTEGER NOT NULL,
             int_value TEXT
@@ -808,125 +813,105 @@ def build_database(
     min_tick: int | None = None
     max_tick = 0
     ordinal = 0
-    change_count = 0
     run_count = 0
     edge_count = 0
     value_ids: dict[str, int] = {}
-    value_xz: dict[int, tuple[int, int]] = {}
-    current_value: dict[int, str] = {}
-    current_run_start: dict[int, int] = {}
-    pending_final_by_id: dict[str, str] = {}
+    value_code: list[int] = [0]  # value_id -> has_x | has_z << 1 | (raw == "0") << 2 | (raw == "1") << 3
+    # Per indexed signal: value id it holds and where its current run started.
+    cur_vid: dict[int, int] = {}
+    run_start: dict[int, int] = {}
+    targets: dict[str, list[tuple[int, bool]]] = {}  # id code -> [(signal_id, is_scalar)]
+    sids_by_id: dict[str, tuple[int, ...]] = {}
+    pending: dict[str, int] = {}  # id code -> value id of its last change at current_tick
     last_raw_by_id: dict[str, str] = {}
+    event_ids: set[str] = set()
+    vector_width: dict[str, int] = {}  # id code -> declared width, for left-extending short vectors
+    dumpoff_intervals: list[list[int | None]] = []  # [start, end) ticks; end None if never dumped on
     before_window = win_start is not None
     pre_window: dict[str, str] = {}  # id code -> value held when the window opens
     stopped_early = False
     changes_batch: list[tuple[int, int, int, int]] = []
     runs_batch: list[tuple[int, int, int, int]] = []
     edges_batch: list[tuple[int, int, int, int, str]] = []
-    VALUE_BATCH = 10000
-
     values_batch: list[tuple[int, str, int, int, str | None]] = []
+    VALUE_BATCH = 10000
+    runs_append = runs_batch.append
+    edges_append = edges_batch.append
+
+    def new_value(raw: str) -> int:
+        # The table starts empty and every value goes through value_ids, so ids can be assigned
+        # here and inserted in batches instead of one INSERT per new value.
+        has_x, has_z, int_value = _value_flags(raw)
+        vid = len(value_code)
+        values_batch.append((vid, raw, has_x, has_z, int_value))
+        value_ids[raw] = vid
+        value_code.append(has_x | has_z << 1 | (raw == "0") << 2 | (raw == "1") << 3)
+        return vid
 
     def value_id(raw: str) -> int:
         cached = value_ids.get(raw)
-        if cached is not None:
-            return cached
-        # The table starts empty and every value goes through this dict, so ids can be assigned
-        # here and inserted in batches instead of one INSERT per new value.
-        has_x, has_z, int_value = _value_flags(raw)
-        vid = len(value_ids) + 1
-        values_batch.append((vid, raw, has_x, has_z, int_value))
-        value_ids[raw] = vid
-        value_xz[vid] = (has_x, has_z)
-        return vid
+        return cached if cached is not None else new_value(raw)
 
-    def classify(prev: str, new: str, prev_vid: int, new_vid: int, scalar: bool) -> str:
-        # Edge kind from canonical raw values; x/z flags are computed once per interned value.
-        if scalar:
-            if prev == "0" and new == "1":
-                return "rise"
-            if prev == "1" and new == "0":
-                return "fall"
-        p_has_x, p_has_z = value_xz[prev_vid]
-        n_has_x, n_has_z = value_xz[new_vid]
-        if not p_has_x and n_has_x:
+    def edge_kind(p: int, n: int, scalar: bool) -> str:
+        # Edge kind from the value codes of the old and new value.
+        if p & 4 and n & 8:
+            return "rise"
+        if p & 8 and n & 4:
+            return "fall"
+        if not p & 1 and n & 1:
             return "x_enter"
-        if p_has_x and not n_has_x:
+        if p & 1 and not n & 1:
             return "x_exit"
-        if not p_has_z and n_has_z:
+        if not p & 2 and n & 2:
             return "z_enter"
-        if p_has_z and not n_has_z:
+        if p & 2 and not n & 2:
             return "z_exit"
         return "scalar_change" if scalar else "vector_change"
 
-    value_id("x")  # every signal starts as x before its first dump
+    # Every (old code, new code, is scalar) combination, so classifying an edge is one list index.
+    kinds = [edge_kind(i >> 5, (i >> 1) & 15, bool(i & 1)) for i in range(512)]
 
-    def flush_batches(force: bool = False) -> None:
-        nonlocal changes_batch, runs_batch, edges_batch, values_batch
-        if values_batch and (force or len(values_batch) >= VALUE_BATCH):
+    x_vid = value_id("x")  # every signal starts as x before its first dump
+
+    def flush_batches() -> None:
+        if values_batch:
             con.executemany("INSERT INTO values_interned(value_id, raw_value, has_x, has_z, int_value) VALUES(?, ?, ?, ?, ?)", values_batch)
-            values_batch = []
-        if changes_batch and (force or len(changes_batch) >= VALUE_BATCH):
+            values_batch.clear()
+        if changes_batch:
             con.executemany("INSERT INTO changes(signal_id, tick, ordinal, value_id) VALUES(?, ?, ?, ?)", changes_batch)
-            changes_batch = []
-        if runs_batch and (force or len(runs_batch) >= VALUE_BATCH):
+            changes_batch.clear()
+        if runs_batch:
             con.executemany("INSERT INTO signal_runs(signal_id, start_tick, end_tick, value_id) VALUES(?, ?, ?, ?)", runs_batch)
-            runs_batch = []
-        if edges_batch and (force or len(edges_batch) >= VALUE_BATCH):
+            runs_batch.clear()
+        if edges_batch:
             con.executemany("INSERT INTO signal_edges(signal_id, tick, from_value_id, to_value_id, edge_kind) VALUES(?, ?, ?, ?, ?)", edges_batch)
-            edges_batch = []
+            edges_batch.clear()
 
     def flush_pending(final_tick: int) -> None:
-        nonlocal run_count, edge_count, pending_final_by_id
-        if not pending_final_by_id:
-            return
-        for id_code, raw in pending_final_by_id.items():
-            new_vid = value_ids.get(raw) or value_id(raw)
-            for sig in id_to_signals[id_code]:
-                sid = sig.signal_id
-                prev = current_value[sid]
-                if raw == prev:
+        nonlocal run_count, edge_count
+        for id_code, new_vid in pending.items():
+            for sid, scalar in targets[id_code]:
+                prev_vid = cur_vid[sid]
+                if prev_vid == new_vid:
                     continue
-                prev_vid = value_ids[prev]
-                start_tick = current_run_start[sid]
+                start_tick = run_start[sid]
                 if build_runs and final_tick > start_tick:
-                    runs_batch.append((sid, start_tick, final_tick, prev_vid))
+                    runs_append((sid, start_tick, final_tick, prev_vid))
                     run_count += 1
                 if build_edges:
-                    if prev == "0" and raw == "1":
-                        kind = "rise"
-                    elif prev == "1" and raw == "0":
-                        kind = "fall"
-                    else:
-                        kind = classify(prev, raw, prev_vid, new_vid, sig.width == 1)
-                    edges_batch.append((sid, final_tick, prev_vid, new_vid, kind))
+                    edges_append((sid, final_tick, prev_vid, new_vid, kinds[value_code[prev_vid] << 5 | value_code[new_vid] << 1 | scalar]))
                     edge_count += 1
-                current_value[sid] = raw
-                current_run_start[sid] = final_tick
-        pending_final_by_id = {}
-        if len(changes_batch) >= VALUE_BATCH or len(runs_batch) >= VALUE_BATCH or len(edges_batch) >= VALUE_BATCH or len(values_batch) >= VALUE_BATCH:
+                cur_vid[sid] = new_vid
+                run_start[sid] = final_tick
+        pending.clear()
+        # runs, edges and values never grow faster than changes, so one length check covers all batches.
+        if len(changes_batch) >= VALUE_BATCH:
             flush_batches()
 
-    def record_change(raw: str, id_code: str) -> None:
-        nonlocal change_count, ordinal, min_tick
-        sigs = id_to_signals.get(id_code)
-        if not sigs:
-            return
-        if before_window:
-            pre_window[id_code] = raw
-            return
-        if last_raw_by_id.get(id_code) == raw:
-            # Re-dump of the value already held ($dumpall, $dumpon, redundant writes): not a change.
-            return
-        last_raw_by_id[id_code] = raw
-        if min_tick is None:
-            min_tick = current_tick
-        vid = value_ids.get(raw) or value_id(raw)
-        for sig in sigs:
-            ordinal += 1
-            changes_batch.append((sig.signal_id, current_tick, ordinal, vid))
-            change_count += 1
-        pending_final_by_id[id_code] = raw
+    def abort(message: str) -> None:
+        con.close()
+        tmp_path.unlink(missing_ok=True)
+        raise ValueError(message)
 
     with _open_text(source) as fh:
         timescale, signal_defs = _parse_header_stream(fh)
@@ -937,91 +922,159 @@ def build_database(
                 tmp_path.unlink(missing_ok=True)
                 raise ValueError(f"signals not in the VCD header: {', '.join(unknown[:20])}")
         indexed_defs = [sig for sig in signal_defs if wanted is None or sig.full_path in wanted]
+        declared_ids = {sig.id_code for sig in signal_defs}
         # Only indexed signals are wired to their id codes, so every other value change is skipped
         # at the first dictionary lookup.
         for sig in indexed_defs:
             id_to_signals.setdefault(sig.id_code, []).append(sig)
-            current_value[sig.signal_id] = "x"
-            current_run_start[sig.signal_id] = 0
+            targets.setdefault(sig.id_code, []).append((sig.signal_id, sig.width == 1))
+            cur_vid[sig.signal_id] = x_vid
+            run_start[sig.signal_id] = 0
+            if sig.kind == "event":
+                event_ids.add(sig.id_code)
+            if sig.width > 1:
+                vector_width[sig.id_code] = sig.width
+        sids_by_id.update((code, tuple(sid for sid, _ in t)) for code, t in targets.items())
         _insert_signals(con, signal_defs)
+        # Plain locals for the hot loop (names shared with nested functions are slower cell lookups).
+        sids_get, last_raw_get, value_ids_get, vector_width_get = sids_by_id.get, last_raw_by_id.get, value_ids.get, vector_width.get
+        append_change, pending_ids = changes_batch.append, pending
 
         skip_until_end = False
+        # VCD body is whitespace-token based: several changes, a timestamp and a whole
+        # $dumpvars ... $end block may share one line.
         for raw_line in fh:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if skip_until_end:
-                if line == "$end" or line.endswith((" $end", "	$end")):
-                    skip_until_end = False
-                continue
-            first = line[0]
-            if first == "#":
-                flush_pending(current_tick)
-                try:
-                    current_tick = int(line[1:].strip())
-                except ValueError as exc:
-                    raise ValueError(f"malformed VCD timestamp: {line!r}") from exc
-                if before_window and current_tick >= win_start:
-                    # The window opens: what each signal held just before becomes its first run.
-                    before_window = False
-                    for id_code, raw in pre_window.items():
-                        value_id(raw)
-                        last_raw_by_id[id_code] = raw
-                        for sig in id_to_signals[id_code]:
-                            current_value[sig.signal_id] = raw
-                    for sig in indexed_defs:
-                        current_run_start[sig.signal_id] = win_start
-                if win_end is not None and current_tick > win_end:
-                    stopped_early = True
-                    break
-                max_tick = max(max_tick, current_tick)
-                continue
-            if first == "$":
-                # Skip non-dump directives such as a multi-line $comment through their $end,
-                # so their text is never misread as value changes.
-                keyword = line.split(maxsplit=1)[0]
-                if keyword not in _DUMP_BLOCKS and not line.endswith((" $end", "	$end")):
-                    skip_until_end = True
-                continue
-            scalar = _SCALAR.get(first)
-            if scalar is not None:
-                record_change(scalar, line[1:].lstrip())
-                continue
-            if first == "p":
-                # Extended VCD port change: p<one state char per bit> <strength0> <strength1> <id>
-                parts = line.split()
-                if len(parts) >= 2:
-                    bits = "".join(_EVCD_STATE.get(ch, "x") for ch in parts[0][1:])
-                    if len(bits) == 1:
-                        record_change(bits, parts[-1])
-                    elif bits:
-                        record_change("b" + bits, parts[-1])
-                continue
-            if first in "bBrRsS":
-                parts = line.split(None, 1)
-                if len(parts) != 2:
+            toks = iter(raw_line.split())
+            for tok in toks:
+                if skip_until_end:
+                    if tok == "$end":
+                        skip_until_end = False
                     continue
-                record_change(_VECTOR_KIND[first] + parts[0][1:].lower(), parts[1].lstrip())
-                continue
-            # Ignore anything else that is not a recognizable value change.
+                first = tok[0]
+                raw = _SCALAR.get(first)
+                if raw is not None:
+                    # Tolerate a space between a scalar value and its id code.
+                    id_code = tok[1:] or next(toks, "")
+                elif first in "bBrRsS":
+                    id_code = next(toks, None)
+                    if id_code is None:
+                        continue
+                    if first in "bB":
+                        raw = tok.lower()  # lowercasing the whole token also turns B into b
+                        width = vector_width_get(id_code)
+                        if width and 1 < len(raw) <= width:
+                            # IEEE 1364 left-extension: 0 for 0/1, else the leftmost value (x, z, ...).
+                            lead = raw[1]
+                            raw = "b" + raw[1:].rjust(width, "0" if lead in "01" else lead)
+                    elif first in "rR":
+                        raw = tok.lower()
+                    else:
+                        # Strings ("s") keep their text verbatim. Writers should escape spaces, but some
+                        # do not: the id code is the next token that a $var declares.
+                        payload = tok[1:]
+                        while id_code not in declared_ids:
+                            more = next(toks, None)
+                            if more is None:
+                                abort(f"malformed_value: string value {'s' + payload + ' ' + id_code!r} at #{current_tick} has no declared id code after it")
+                            payload, id_code = f"{payload} {id_code}", more
+                        raw = "s" + payload
+                elif first == "#":
+                    if pending:
+                        flush_pending(current_tick)
+                    try:
+                        tick = int(tok[1:])
+                    except ValueError as exc:
+                        raise ValueError(f"malformed VCD timestamp: {tok!r}") from exc
+                    if tick < current_tick:
+                        con.close()
+                        tmp_path.unlink(missing_ok=True)
+                        raise ValueError(f"time_not_monotonic: timestamp #{tick} comes after #{current_tick}; VCD time must not go backwards")
+                    current_tick = tick
+                    if before_window and current_tick >= win_start:
+                        # The window opens: what each signal held just before becomes its first run.
+                        before_window = False
+                        for code, held in pre_window.items():
+                            vid = value_id(held)
+                            last_raw_by_id[code] = held
+                            for sid in sids_by_id[code]:
+                                cur_vid[sid] = vid
+                        for sig in indexed_defs:
+                            run_start[sig.signal_id] = win_start
+                    if win_end is not None and current_tick > win_end:
+                        stopped_early = True
+                        break
+                    if current_tick > max_tick:
+                        max_tick = current_tick
+                    continue
+                elif first == "$":
+                    if tok in ("$dumpoff", "$dumpportsoff"):
+                        if not dumpoff_intervals or dumpoff_intervals[-1][1] is not None:
+                            dumpoff_intervals.append([current_tick, None])
+                    elif tok in ("$dumpon", "$dumpportson"):
+                        if dumpoff_intervals and dumpoff_intervals[-1][1] is None:
+                            dumpoff_intervals[-1][1] = current_tick
+                    elif tok not in _DUMP_BLOCKS:
+                        # Skip non-dump directives such as a $comment through their $end,
+                        # so their text is never misread as value changes.
+                        skip_until_end = True
+                    continue
+                elif first == "p":
+                    # Extended VCD port change: p<one state char per bit> <strength0> <strength1> <id>
+                    rest = [t for t in (next(toks, None), next(toks, None), next(toks, None)) if t is not None]
+                    if not rest:
+                        continue
+                    bits = "".join(_EVCD_STATE.get(ch, "x") for ch in tok[1:])
+                    if not bits:
+                        continue
+                    raw = bits if len(bits) == 1 else "b" + bits
+                    id_code = rest[-1]
+                else:
+                    continue  # anything else is not a recognizable value change
+                # A value change: raw is canonical, id_code names the signal(s).
+                sids = sids_get(id_code)
+                if sids is None:
+                    if id_code not in declared_ids:
+                        abort(f"unknown_id_code: value {raw!r} at #{current_tick} is for id code {id_code!r}, which no $var declares")
+                    continue  # declared but outside a signal subset
+                if before_window:
+                    pre_window[id_code] = raw
+                    continue
+                if last_raw_get(id_code) == raw and id_code not in event_ids:
+                    # Re-dump of the value already held ($dumpall, $dumpon, redundant writes): not a change.
+                    # An event is different: every write of it is a trigger.
+                    continue
+                last_raw_by_id[id_code] = raw
+                if min_tick is None:
+                    min_tick = current_tick
+                vid = value_ids_get(raw)
+                if vid is None:
+                    vid = new_value(raw)
+                for sid in sids:
+                    ordinal += 1
+                    append_change((sid, current_tick, ordinal, vid))
+                pending_ids[id_code] = vid
+            if stopped_early:
+                break
 
+    change_count = ordinal
     if before_window:
         con.close()
         tmp_path.unlink(missing_ok=True)
         raise ValueError(f"index window starts at tick {win_start}, after the dump ends (last tick {max_tick})")
     if not stopped_early:
-        flush_pending(current_tick)
+        if pending:
+            flush_pending(current_tick)
     else:
         max_tick = win_end
     end_tick = max_tick + 1
     if build_runs:
         for sig in indexed_defs:
-            start_tick = current_run_start.get(sig.signal_id, 0)
-            raw = current_value.get(sig.signal_id, "x")
+            sid = sig.signal_id
+            start_tick = run_start[sid]
             if end_tick > start_tick:
-                runs_batch.append((sig.signal_id, start_tick, end_tick, value_id(raw)))
+                runs_append((sid, start_tick, end_tick, cur_vid[sid]))
                 run_count += 1
-    flush_batches(force=True)
+    flush_batches()
 
     meta = _base_meta(source, source_stat, timescale, len(signal_defs))
     meta.update({
@@ -1040,6 +1093,8 @@ def build_database(
         "index_start_tick": str(win_start or 0),
         "index_window_end": str(win_end) if win_end is not None else "",
         "index_stopped_early": "1" if stopped_early else "0",
+        # x values written inside $dumpoff mean "not dumped", not a simulated X.
+        "dumpoff_intervals": json.dumps(dumpoff_intervals),
     })
     if wanted is not None:
         con.execute("CREATE TABLE indexed_signals (signal_id INTEGER PRIMARY KEY)")
